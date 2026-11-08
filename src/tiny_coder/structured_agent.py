@@ -24,7 +24,6 @@ from tiny_coder.llm import (
     LlmChatOutcome,
     LlmConfig,
     LlmExchange,
-    ToolCall,
     ToolCallDelta,
     ToolChoice,
     parse_structured,
@@ -51,11 +50,6 @@ _ATTEMPT_KEY = "_attempt"
 _RETRY_KEY = "_retry"
 _RESPONSE_FORMAT_KEY = "_response_format"
 _SYSTEM_PROMPT_KEY = "_system_prompt"
-SUBMIT_RESULT = "submit_result"
-
-
-async def _submit_result(state: State, **kwargs: Any) -> str:
-    raise RuntimeError("submit_result is handled by the agent loop")
 
 
 @dataclass
@@ -120,7 +114,7 @@ class AgentCall:
     tools: list[Tool[..., Any]] = field(default_factory=list)
     turn: int = 1
     prepared_extensions: set[int] = field(default_factory=set, repr=False)
-    submission_enabled: bool = True
+    context_ready: bool = True
     tool_choice: ToolChoice | None = None
     parallel_tool_calls: bool | None = None
     call_id: str = field(default_factory=lambda: uuid4().hex)
@@ -133,20 +127,8 @@ class AgentCall:
         _register_tools(self.tools, *definitions, replace=replace)
 
     @property
-    def submission(self) -> ToolCall | None:
-        if self.outcome is not None and self.response_model is not None and self.tools:
-            return next(
-                (tc for tc in self.outcome.tool_calls if tc.function.get("name") == SUBMIT_RESULT),
-                None,
-            )
-        return None
-
-    @property
     def response_text(self) -> str:
-        """The final JSON, whether returned as text or submit_result arguments."""
-        submission = self.submission
-        if submission is not None:
-            return submission.function.get("arguments", "")
+        """Text returned by the model, independent of tool execution."""
         return self.outcome.text if self.outcome is not None else ""
 
 
@@ -179,8 +161,6 @@ class StructuredResult:
     @property
     def text(self) -> str:
         """Content of the last non-empty assistant message."""
-        if self.output is not None and self.outcome is not None and self.outcome.tool_calls:
-            return self.output.model_dump_json()
         for message in reversed(self.messages):
             if message.get("role") != "assistant":
                 continue
@@ -391,7 +371,7 @@ class StructuredAgent(Agent[StructuredInput, StructuredResult]):
     async def _run_call(self, call: AgentCall) -> None:
         """Run the ordered lifecycle; release resources before dispatching failures."""
         # Extensions import the event types above; load the default parser after module setup.
-        from tiny_coder.agent_extensions import ResponseValidationError, StructuredOutput
+        from tiny_coder.agent_extensions import StructuredOutput
 
         call.timing = CallTiming()
         try:
@@ -405,32 +385,11 @@ class StructuredAgent(Agent[StructuredInput, StructuredResult]):
                     call.messages.append(call.outcome.message)
                     await self.events.emit(RESPONSE_RECEIVED, call)
                 with call.timing.measure("validation"):
-                    if (
-                        call.response_model is not None
-                        and call.tool_choice == {"type": "function", "name": SUBMIT_RESULT}
-                        and call.submission is None
-                    ):
-                        requested = [
-                            tool.function.get("name", "") for tool in call.outcome.tool_calls
-                        ]
-                        raise ResponseValidationError(
-                            f"submit_result required; received {requested or 'assistant text'}",
-                            code="submission_required",
-                            context={"expected_tool": SUBMIT_RESULT, "received_tools": requested},
-                            suggestion="Call submit_result alone with the complete result object matching its schema. Context is already loaded; do not request other tools or emit assistant text. No tool from this rejected response was executed.",
-                        )
-                    if call.submission is not None and len(call.outcome.tool_calls) != 1:
-                        raise ResponseValidationError(
-                            "submit_result must be the only tool call in its turn",
-                            suggestion="Complete context tool calls first, then call submit_result once in a separate turn.",
-                        )
-                    if not call.outcome.tool_calls or call.submission is not None:
+                    if not call.outcome.tool_calls:
                         await self.events.emit(BEFORE_OUTPUT, call)
                     await self.events.emit(AFTER_CALL, call)
                     if call.response_model is not None and call.output is None:
                         await StructuredOutput(self.accept).parse(call)
-                    if call.submission is not None:
-                        self._submission_reply(call, '{"accepted":true}')
         except asyncio.CancelledError:
             call.cancelled = True
             raise
@@ -443,19 +402,6 @@ class StructuredAgent(Agent[StructuredInput, StructuredResult]):
         finally:
             call.timing.finish()
             await self.events.emit(CALL_FINISHED, call)
-
-    @staticmethod
-    def _submission_reply(call: AgentCall, content: str) -> None:
-        assert call.outcome is not None
-        for tool_call in call.outcome.tool_calls:
-            call.messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "name": tool_call.function.get("name", ""),
-                    "content": content,
-                }
-            )
 
     async def _tools(self, state: State) -> dict[str, Any]:
         invocation = self._invocation.get()
@@ -476,26 +422,7 @@ class StructuredAgent(Agent[StructuredInput, StructuredResult]):
         # out of graph history so retries and tool loops cannot duplicate them.
         call.steering = current_instructions()
         tools = list(call.tools)
-        if tools and call.response_model is not None:
-            if any(tool.name == SUBMIT_RESULT for tool in tools):
-                raise ValueError(f"reserved tool name: {SUBMIT_RESULT}")
-
-        if tools and call.response_model is not None and call.submission_enabled:
-            tools.append(
-                Tool(
-                    name=SUBMIT_RESULT,
-                    description="Submit the complete final result after reading context and completing the task. Call this alone. Validation errors are returned for correction; a rejected submission is not accepted.",
-                    model=call.response_model,
-                    handler=_submit_result,
-                    parameters_schema=call.response_format["schema"]
-                    if call.response_format is not None
-                    else None,
-                )
-            )
         ToolNode(tools)  # Reject duplicate names before sending any request.
-        tool_choice = call.tool_choice
-        if tool_choice is None and tools and call.response_model is not None:
-            tool_choice = "required"
         return await stream_llm_chat(
             llm_cfg=call.llm_config,
             messages=[
@@ -504,9 +431,9 @@ class StructuredAgent(Agent[StructuredInput, StructuredResult]):
                 *({"role": "user", "content": text} for text in call.steering),
             ],
             tools=tools or None,
-            tool_choice=tool_choice,
+            tool_choice=call.tool_choice,
             parallel_tool_calls=call.parallel_tool_calls,
-            response_format=None if tools else call.response_format,
+            response_format=call.response_format,
             on_chunk=self._emit_chunk if self.events.has_subscribers(CHUNK_RECEIVED) else None,
             on_tool_chunk=self._emit_tool_chunk
             if self.events.has_subscribers(TOOL_CHUNK_RECEIVED)
@@ -569,13 +496,12 @@ def create_structured_agent(
 ) -> StructuredAgent:
     """Build a bounded task loop; no prompt or output extension is required.
 
-    With tools and a response model, expose submit_result with that model's schema
-    and validate its arguments locally; exploration is not constrained to JSON output.
-    Without tools, request JSON schema output directly. ``accept`` may reject a result
+    Tools perform operations; a final assistant response ends the loop. A response
+    model requests JSON schema output and validates the final text. ``accept`` may reject a result
     before it is returned. ``max_attempts`` enables failure feedback and retries;
     failed tool rounds also consume this budget; successful tool rounds do not.
     ``max_steps`` bounds all LLM and tool-node executions, including loops without
-    a final submission.
+    a final response.
     """
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")

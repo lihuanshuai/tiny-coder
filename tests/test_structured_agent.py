@@ -31,33 +31,32 @@ from tiny_coder.tool_node import Tool, tool
 @pytest.mark.parametrize(
     "invalid", [{"name": "done", "count": "2"}, {"name": "done", "count": 2, "stray": True}]
 )
-def test_submission_arguments_are_rejected_before_acceptance_with_specific_feedback(
-    invalid: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
+def test_final_response_validation_precedes_acceptance(
+    invalid: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    turns = 0
+    from pydantic import ConfigDict
+
+    class Result(BaseModel):
+        model_config = ConfigDict(strict=True, extra="forbid")
+        name: str
+        count: int
+
     accepted: list[BaseModel] = []
+    turns = 0
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
         nonlocal turns
         turns += 1
+        assert {tool.name for tool in kwargs["tools"]} == {"echo"}
+        assert kwargs["tool_choice"] is None
+        assert kwargs["response_format"]["schema"]["title"] == "Result"
         if turns == 1:
-            return _outcome(
-                tool_calls=(
-                    ToolCall(
-                        id="bad",
-                        type="function",
-                        function={"name": "submit_result", "arguments": json.dumps(invalid)},
-                    ),
-                )
-            )
+            return _outcome(json.dumps(invalid))
         feedback = json.loads(kwargs["messages"][-1]["content"])
-        assert feedback["validation_errors"][0]["type"] == "invalid_tool_arguments"
-        assert "submit_result:" in feedback["response_suggestion"]
-        expected = "Remove `stray`" if "stray" in invalid else "JSON type integer"
-        assert expected in feedback["response_suggestion"]
+        detail = feedback["validation_errors"][0]
+        assert detail["loc"] == (["stray"] if "stray" in invalid else ["count"])
         assert not accepted
-        return _outcome(tool_calls=(_submit_call("done", 2),))
+        return _outcome('{"name":"done","count":2}')
 
     async def accept(call: AgentCall, output: BaseModel) -> None:
         accepted.append(output)
@@ -65,14 +64,15 @@ def test_submission_arguments_are_rejected_before_acceptance_with_specific_feedb
     monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
-        response_model=SampleStructured,
+        response_model=Result,
         tools=[echo_tool],
         accept=accept,
         max_attempts=2,
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Submit the result")))
-    assert accepted == [SampleStructured(name="done", count=2)]
+    result = asyncio.run(agent.invoke(StructuredInput(prompt="Finish the task")))
+    assert accepted == [Result(name="done", count=2)]
     assert result.output == accepted[0]
+    assert result.messages[-1]["role"] == "assistant"
 
 
 class SampleLlmConfig(LlmConfig):
@@ -106,7 +106,7 @@ async def _echo(state: State, text: str) -> str:
 echo_tool = Tool.from_model(EchoArgs, _echo, name="echo")
 
 
-@pytest.mark.parametrize("recover", [True, False])
+@pytest.mark.parametrize('recover', [True, False])
 def test_incomplete_tool_output_gets_specific_feedback_without_losing_context(
     monkeypatch: pytest.MonkeyPatch, recover: bool
 ) -> None:
@@ -116,97 +116,56 @@ def test_incomplete_tool_output_gets_specific_feedback_without_losing_context(
         nonlocal turns
         turns += 1
         if turns == 2:
-            feedback = json.loads(kwargs["messages"][-1]["content"])
-            error = feedback["validation_errors"][0]
-            assert error["type"] == "output_incomplete"
-            assert error["ctx"]["reason"] == "max_output_tokens"
-            assert error["ctx"]["max_output_tokens"] == 100
-            assert error["ctx"]["tool_names"] == ["submit_result"]
-            assert "one small complete tool call" in feedback["response_suggestion"]
-            assert "Do not repeat unchanged context reads" in feedback["response_suggestion"]
-            assert kwargs["messages"][1]["content"] == "Use the loaded source."
+            feedback = json.loads(kwargs['messages'][-1]['content'])
+            error = feedback['validation_errors'][0]
+            assert error['type'] == 'output_incomplete'
+            assert error['ctx']['reason'] == 'max_output_tokens'
+            assert error['ctx']['max_output_tokens'] == 100
+            assert error['ctx']['tool_names'] == ['echo']
+            assert 'one small complete tool call' in feedback['response_suggestion']
+            assert 'Do not repeat unchanged context reads' in feedback['response_suggestion']
+            assert kwargs['messages'][1]['content'] == 'Use the loaded source.'
             if recover:
-                return _outcome(tool_calls=(_submit_call("done", 2),))
+                return _final_outcome('done', 2)
         raise IncompleteResponseError(
-            status="incomplete",
-            reason="max_output_tokens",
+            status='incomplete',
+            reason='max_output_tokens',
             max_output_tokens=100,
-            tool_names=("submit_result",),
+            tool_names=('echo',),
         )
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=SampleStructured,
         max_attempts=2,
         tools=[echo_tool],
     )
-    request = StructuredInput(prompt="Use the loaded source.", state={"queued": ["keep"]})
+    request = StructuredInput(prompt='Use the loaded source.', state={'queued': ['keep']})
     if recover:
         result = asyncio.run(agent.invoke(request))
-        assert result.model(SampleStructured) == SampleStructured(name="done", count=2)
-        assert result.state["queued"] == ["keep"]
+        assert result.model(SampleStructured) == SampleStructured(name='done', count=2)
+        assert result.state['queued'] == ['keep']
     else:
-        with pytest.raises(RuntimeError, match="one small complete tool call"):
+        with pytest.raises(RuntimeError, match='one small complete tool call'):
             asyncio.run(agent.invoke(request))
     assert turns == 2
 
 
-@pytest.mark.parametrize("recover", [True, False])
-def test_forced_submission_rejects_other_tools_without_executing_them(
-    monkeypatch: pytest.MonkeyPatch, recover: bool
+def test_final_response_can_end_a_tool_agent_without_an_extra_receipt(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    turns = 0
-    executed: list[str] = []
-
-    async def echo(state: State, text: str) -> str:
-        executed.append(text)
-        return text
-
-    async def prepare(call: AgentCall) -> None:
-        call.tool_choice = {"type": "function", "name": "submit_result"}
-        call.parallel_tool_calls = False
-
     async def llm(**kwargs: Any) -> LlmChatOutcome:
-        nonlocal turns
-        turns += 1
-        assert kwargs["tool_choice"] == {"type": "function", "name": "submit_result"}
-        assert kwargs["parallel_tool_calls"] is False
-        if turns == 2:
-            feedback = json.loads(kwargs["messages"][-1]["content"])
-            error = feedback["validation_errors"][0]
-            assert error["type"] == "submission_required"
-            assert error["ctx"]["received_tools"] == ["echo"]
-            assert "Call submit_result alone" in feedback["response_suggestion"]
-            assert not executed
-            if recover:
-                return _outcome(tool_calls=(_submit_call("done", 2),))
-        return _outcome(
-            tool_calls=(
-                ToolCall(
-                    id=f"ignored-{turns}",
-                    type="function",
-                    function={"name": "echo", "arguments": json.dumps({"text": "do not execute"})},
-                ),
-            )
-        )
+        assert [tool.name for tool in kwargs["tools"]] == ["echo"]
+        return _final_outcome("done", 2)
 
     monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
     agent = create_structured_agent(
-        llm_config=SampleLlmConfig(),
-        response_model=SampleStructured,
-        max_attempts=2,
-        tools=[Tool.from_model(EchoArgs, echo, name="echo")],
+        llm_config=SampleLlmConfig(), response_model=SampleStructured, tools=[echo_tool]
     )
-    agent.events.subscribe(BEFORE_CALL, prepare)
-    if recover:
-        result = asyncio.run(agent.invoke(StructuredInput(prompt="Submit the result")))
-        assert result.output == SampleStructured(name="done", count=2)
-    else:
-        with pytest.raises(RuntimeError, match="submit_result required"):
-            asyncio.run(agent.invoke(StructuredInput(prompt="Submit the result")))
-    assert turns == 2
-    assert not executed
+    result = asyncio.run(agent.invoke(StructuredInput(prompt="Finish")))
+    assert result.model(SampleStructured) == SampleStructured(name="done", count=2)
+    assert [message["role"] for message in result.messages] == ["user", "assistant"]
 
 
 def test_steering_reaches_reused_children_and_rendered_retries(
@@ -366,15 +325,8 @@ def _echo_call(text: str) -> ToolCall:
     )
 
 
-def _submit_call(name: str, count: int) -> ToolCall:
-    return ToolCall(
-        id=f"submit-{name}",
-        type="function",
-        function={
-            "name": "submit_result",
-            "arguments": SampleStructured(name=name, count=count).model_dump_json(),
-        },
-    )
+def _final_outcome(name: str, count: int) -> LlmChatOutcome:
+    return _outcome(SampleStructured(name=name, count=count).model_dump_json())
 
 
 def _fake_llm(
@@ -519,36 +471,22 @@ def test_create_structured_agent_routes_tool_calls_then_returns_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_calls: list[list[dict[str, Any]]] = []
-    queue = [
-        _outcome(tool_calls=(_echo_call("hello"),)),
-        _outcome(tool_calls=(_submit_call("done", 1),)),
-    ]
-    monkeypatch.setattr(
-        "tiny_coder.structured_agent.stream_llm_chat",
-        _fake_llm(fake_calls, queue),
-    )
-
+    queue = [_outcome(tool_calls=(_echo_call('hello'),)), _final_outcome('done', 1)]
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', _fake_llm(fake_calls, queue))
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=SampleStructured,
-        system_prompt="Use echo when asked.",
+        system_prompt='Use echo when asked.',
         tools=[echo_tool],
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="go")))
-
-    assert [tool.name for tool in agent.tools] == ["echo"]
-    assert result.model(SampleStructured) == SampleStructured(name="done", count=1)
-    assert [m["role"] for m in result.messages] == [
-        "user",
-        "assistant",
-        "tool",
-        "assistant",
-        "tool",
-    ]
-    tool_message = next(m for m in result.messages if m["role"] == "tool")
-    assert tool_message["content"] == "echo:hello"
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='go')))
+    assert [tool.name for tool in agent.tools] == ['echo']
+    assert result.model(SampleStructured) == SampleStructured(name='done', count=1)
+    assert [m['role'] for m in result.messages] == ['user', 'assistant', 'tool', 'assistant']
+    tool_message = next((m for m in result.messages if m['role'] == 'tool'))
+    assert tool_message['content'] == 'echo:hello'
     assert len(fake_calls) == 2
-    assert fake_calls[1][-1]["role"] == "tool"
+    assert fake_calls[1][-1]['role'] == 'tool'
 
 
 def test_create_structured_agent_without_tools_sends_none(
@@ -691,12 +629,12 @@ def test_hook_loop_preserves_tool_results_and_json_checkpoint(
 
     requests: list[list[dict[str, Any]]] = []
     queue = [
-        _outcome(tool_calls=(_echo_call("hello"),)),
-        _outcome(tool_calls=(_submit_call("interim", 1),)),
-        _outcome(tool_calls=(_submit_call("done", 2),)),
+        _outcome(tool_calls=(_echo_call('hello'),)),
+        _final_outcome('interim', 1),
+        _final_outcome('done', 2),
     ]
-    checkpointer = JsonCheckpointer(tmp_path / "hooks.json")
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", _fake_llm(requests, queue))
+    checkpointer = JsonCheckpointer(tmp_path / 'hooks.json')
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', _fake_llm(requests, queue))
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=SampleStructured,
@@ -707,18 +645,17 @@ def test_hook_loop_preserves_tool_results_and_json_checkpoint(
 
     async def continue_after_interim(call: AgentCall) -> None:
         assert call.outcome is not None
-        call.retry = "interim" in call.response_text
+        call.retry = 'interim' in call.response_text
 
     agent.events.subscribe(AFTER_CALL, continue_after_interim)
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="go")))
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='go')))
     checkpoint = asyncio.run(checkpointer.load())
-
-    assert result.model(SampleStructured) == SampleStructured(name="done", count=2)
-    assert requests[1][-1]["content"] == "echo:hello"
-    assert any(m["content"] == "echo:hello" for m in requests[2])
-    assert requests[2][-1]["name"] == "submit_result"
+    assert result.model(SampleStructured) == SampleStructured(name='done', count=2)
+    assert requests[1][-1]['content'] == 'echo:hello'
+    assert any((m['content'] == 'echo:hello' for m in requests[2]))
+    assert requests[2][-1]['role'] == 'assistant'
     assert checkpoint is not None and checkpoint.step == 4
-    assert set(result.state) == {"messages"}
+    assert set(result.state) == {'messages'}
 
 
 def test_hook_loop_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:

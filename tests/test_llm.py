@@ -65,7 +65,7 @@ def test_tool_wire_schema_exposes_nested_arrays_and_preserves_constraints() -> N
         },
     }
     original = deepcopy(schema)
-    wire = tool_openai_spec(SimpleNamespace(name="submit_result", parameters=schema))["parameters"]
+    wire = tool_openai_spec(SimpleNamespace(name="save", parameters=schema))["parameters"]
     file = wire["properties"]["files"]["items"]
     assert file["type"] == "object"
     assert file["properties"]["path"]["enum"] == ["note.md"]
@@ -455,8 +455,8 @@ def test_named_tool_choice_rejects_unavailable_tool_before_request(
 ) -> None:
     _patch(monkeypatch, [_terminal()])
     tool = SimpleNamespace(name='read_file', description='Read', parameters={'type': 'object'})
-    with pytest.raises(ValueError, match='named tool_choice is not available: submit_result'):
-        _run(tools=[tool], tool_choice={'type': 'function', 'name': 'submit_result'})
+    with pytest.raises(ValueError, match='named tool_choice is not available: save'):
+        _run(tools=[tool], tool_choice={'type': 'function', 'name': 'save'})
     assert FakeResponses.kwargs == {}
 
 
@@ -628,7 +628,7 @@ def test_reasoning_replayed_but_rejected_arguments_follow_edited_history(
         'type': 'function_call',
         'id': 'fc_1',
         'call_id': 'call_1',
-        'name': 'submit_result',
+        'name': 'save',
         'arguments': '{"files":"broken"}',
     }
     _patch(monkeypatch, [_terminal(_response(output=[reasoning, function]))])
@@ -838,15 +838,16 @@ def test_agent_loop_uses_native_responses_over_sdk_transport(
         body = json.loads(request.content)
         requests.append(body)
         assert body['store'] is False
-        assert body['tool_choice'] == 'required'
+        assert 'tool_choice' not in body
         assert body['reasoning'] == {'effort': 'none'}
         assert 'think' not in body
         assert 'messages' not in body and 'response_format' not in body
-        assert {tool['name'] for tool in body['tools']} == {'inspect', 'submit_result'}
-        submit = next(tool for tool in body['tools'] if tool['name'] == 'submit_result')
-        assert submit['strict'] is True
-        assert submit['parameters']['additionalProperties'] is False
-        assert submit['parameters']['required'] == ['summary']
+        assert {tool['name'] for tool in body['tools']} == {'inspect'}
+        response_format = body['text']['format']
+        assert response_format['type'] == 'json_schema'
+        assert response_format['strict'] is True
+        assert response_format['schema']['additionalProperties'] is False
+        assert response_format['schema']['required'] == ['summary']
         inspect_tool = next(tool for tool in body['tools'] if tool['name'] == 'inspect')
         assert inspect_tool['strict'] is True
         if len(requests) == 1:
@@ -869,15 +870,10 @@ def test_agent_loop_uses_native_responses_over_sdk_transport(
                 'output': 'record-13',
             } in body['input']
             items = [
-                {
-                    'type': 'function_call',
-                    'id': 'fc_2',
-                    'call_id': 'call_2',
-                    'name': 'submit_result',
-                    'arguments': '{"summary":"record-13"}',
-                }
+                item.model_dump(mode='json') for item in _response('{"summary":"record-13"}').output
             ]
-        items.insert(0, _response('Calling the tool.').output[0].model_dump(mode='json'))
+        if len(requests) == 1:
+            items.insert(0, _response('Calling the tool.').output[0].model_dump(mode='json'))
         event = _terminal(_response(output=items)).model_dump(mode='json')
         delta = {
             'type': 'response.output_text.delta',
@@ -885,7 +881,7 @@ def test_agent_loop_uses_native_responses_over_sdk_transport(
             'item_id': 'msg_1',
             'output_index': 0,
             'content_index': 0,
-            'delta': 'Calling the tool.',
+            'delta': 'Calling the tool.' if len(requests) == 1 else '{"summary":"record-13"}',
             'logprobs': [],
         }
         return httpx.Response(
@@ -923,7 +919,7 @@ def test_agent_loop_uses_native_responses_over_sdk_transport(
     result = asyncio.run(agent.invoke(StructuredInput(prompt='Inspect A-13.')))
     assert result.output == _SummaryOutput(summary='record-13')
     assert len(requests) == 2
-    assert chunks == ['Calling the tool.', 'Calling the tool.']
+    assert chunks == ['Calling the tool.', '{"summary":"record-13"}']
 
 
 @pytest.mark.parametrize('recovers', [False, True])
@@ -988,10 +984,12 @@ def test_agent_retries_interrupted_sdk_stream_without_replaying_tools(
             'type': 'function_call',
             'id': f'fc_{len(requests)}',
             'call_id': f'call_{len(requests)}',
-            'name': 'edit' if len(requests) == 1 else 'submit_result',
-            'arguments': '{"text":"complete"}' if len(requests) == 1 else '{"summary":"saved"}',
+            'name': 'edit',
+            'arguments': '{"text":"complete"}',
         }
-        event = _terminal(_response(output=[item])).model_dump(mode='json')
+        event = _terminal(
+            _response(output=[item]) if len(requests) == 1 else _response('{"summary":"saved"}')
+        ).model_dump(mode='json')
         return httpx.Response(
             200,
             headers={'Content-Type': 'text/event-stream'},

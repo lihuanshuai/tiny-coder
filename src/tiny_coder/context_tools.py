@@ -17,7 +17,6 @@ from tiny_coder.state import State
 from tiny_coder.structured_agent import (
     BEFORE_CALL,
     BEFORE_OUTPUT,
-    SUBMIT_RESULT,
     AgentCall,
     AgentExtension,
 )
@@ -151,15 +150,9 @@ class ContextTools(AgentExtension):
 
     async def prepare(self, call: AgentCall) -> None:
         # Validate the allowlist before the first request as well as on each read.
-        call.submission_enabled = not self._missing(call)
-        if not call.submission_enabled:
+        call.context_ready = not self._missing(call)
+        if not call.context_ready:
             call.tool_choice = {"type": "function", "name": "read_required"}
-        elif (
-            call.response_model is not None
-            and isinstance(call.previous_error, ResponseValidationError)
-            and call.previous_error.code == "submission_required"
-        ):
-            call.tool_choice = {"type": "function", "name": SUBMIT_RESULT}
 
         key = f"context_tools:{id(self)}"
         reader = call.invocation_data.get(key)
@@ -170,7 +163,8 @@ class ContextTools(AgentExtension):
         else:
             reader.call = call
 
-        if call.submission_enabled and call.response_model is not None and call.messages:
+        unchanged_tool = None
+        if call.context_ready and call.messages:
             last = call.messages[-1]
             if last.get("role") == "tool" and last.get("name") in {"list_files", "read_required"}:
                 try:
@@ -185,12 +179,13 @@ class ContextTools(AgentExtension):
                         or reply.get("revision") == text_revision(reader.listing())
                     )
                 ):
-                    call.tool_choice = {"type": "function", "name": SUBMIT_RESULT}
+                    unchanged_tool = last["name"]
 
         definitions = [
             configured
             for definition in reader.tools
-            if (configured := self.configure_tool(call, definition)) is not None
+            if definition.name != unchanged_tool
+            and (configured := self.configure_tool(call, definition)) is not None
         ]
         names = {definition.name for definition in reader.tools}
         call.tools = [definition for definition in call.tools if definition.name not in names]
@@ -207,7 +202,7 @@ class ContextTools(AgentExtension):
 
     async def check_reads(self, call: AgentCall) -> None:
         assert call.outcome is not None
-        if call.outcome.tool_calls and call.submission is None:
+        if call.outcome.tool_calls:
             return
         missing = self._missing(call)
         if missing:
@@ -215,7 +210,7 @@ class ContextTools(AgentExtension):
                 f"required context not read at its current revision: {', '.join(missing)}",
                 code="context_not_read",
                 context={"paths": missing},
-                suggestion="Call read_required once to read all listed paths at their current revisions, then submit the complete result. Alternatively use read_file to cover all their lines. grep hits do not provide full source. No submission has been accepted.",
+                suggestion="Call read_required once to read all listed paths at their current revisions, then return the final response. Alternatively use read_file to cover all their lines. grep hits do not provide full source. No final response has been accepted.",
             )
 
 

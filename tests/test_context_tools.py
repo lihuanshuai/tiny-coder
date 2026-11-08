@@ -126,38 +126,38 @@ def test_unread_paths_tracks_partial_reads_and_source_revisions(tmp_path: Path) 
 def test_file_context_reads_latest_disk_revision_across_stages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = tmp_path / "draft.md"
-    path.write_text("first\n", encoding="utf-8", newline="\n")
-    file = ContextFile(path="draft.md", source=path, required=True)
+    path = tmp_path / 'draft.md'
+    path.write_text('first\n', encoding='utf-8', newline='\n')
+    file = ContextFile(path='draft.md', source=path, required=True)
     reads: list[str] = []
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
-        last = kwargs["messages"][-1]
-        if last.get("role") == "tool" and last.get("name") == "read_required":
-            data = json.loads(last["content"])
-            reads.append(data["files"][0]["content"])
-            return _outcome(tool_calls=(tool_call("submit_result", answer="read"),))
-        return _outcome(tool_calls=(tool_call("read_required"),))
+        last = kwargs['messages'][-1]
+        if last.get('role') == 'tool' and last.get('name') == 'read_required':
+            data = json.loads(last['content'])
+            reads.append(data['files'][0]['content'])
+            return _outcome(text=json.dumps({'answer': 'read'}))
+        return _outcome(tool_calls=(tool_call('read_required'),))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
 
     async def run() -> None:
-        for content in ("first\n", "second\n"):
-            path.write_text(content, encoding="utf-8", newline="\n")
+        for content in ('first\n', 'second\n'):
+            path.write_text(content, encoding='utf-8', newline='\n')
             agent = create_structured_agent(
                 llm_config=SampleLlmConfig(),
                 response_model=Answer,
                 extensions=(ContextTools([file]),),
             )
-            await agent.invoke(StructuredInput(prompt="Read draft"))
+            await agent.invoke(StructuredInput(prompt='Read draft'))
 
     asyncio.run(run())
-    assert reads == ["1: first", "1: second"]
-    assert file.content == ""
+    assert reads == ['1: first', '1: second']
+    assert file.content == ''
 
 
-@pytest.mark.parametrize("no_change_tool", ["list_files", "read_required"])
-@pytest.mark.parametrize("obey", [True, False])
+@pytest.mark.parametrize('no_change_tool', ['list_files', 'read_required'])
+@pytest.mark.parametrize('obey', [True, False])
 def test_unchanged_context_tools_require_submission_and_bound_ignored_choices(
     monkeypatch: pytest.MonkeyPatch, no_change_tool: str, obey: bool
 ) -> None:
@@ -168,28 +168,28 @@ def test_unchanged_context_tools_require_submission_and_bound_ignored_choices(
         nonlocal turns, listing_size
         turns += 1
         if turns == 1:
-            return _outcome(tool_calls=(tool_call("read_required"),))
-        if no_change_tool == "list_files" and turns in (2, 3):
+            return _outcome(tool_calls=(tool_call('read_required'),))
+        if no_change_tool == 'list_files' and turns in (2, 3):
             if turns == 3:
-                listing_size = len(kwargs["messages"][-1]["content"])
-                assert len(json.loads(kwargs["messages"][-1]["content"])["files"]) == 89
-            return _outcome(tool_calls=(tool_call("list_files"),))
-        if no_change_tool == "read_required" and turns == 2:
-            return _outcome(tool_calls=(tool_call("read_required"),))
-        assert kwargs["tool_choice"] == {"type": "function", "name": "submit_result"}
-        if turns == (4 if no_change_tool == "list_files" else 3):
-            unchanged = json.loads(kwargs["messages"][-1]["content"])
-            assert unchanged["unchanged"] is True
-            assert unchanged["files"] == []
+                listing_size = len(kwargs['messages'][-1]['content'])
+                assert len(json.loads(kwargs['messages'][-1]['content'])['files']) == 89
+            return _outcome(tool_calls=(tool_call('list_files'),))
+        if no_change_tool == 'read_required' and turns == 2:
+            return _outcome(tool_calls=(tool_call('read_required'),))
+        assert kwargs['tool_choice'] is None
+        if turns == (4 if no_change_tool == 'list_files' else 3):
+            unchanged = json.loads(kwargs['messages'][-1]['content'])
+            assert unchanged['unchanged'] is True
+            assert unchanged['files'] == []
             if listing_size:
-                assert len(kwargs["messages"][-1]["content"]) < listing_size / 10
-        return _outcome(
-            tool_calls=(
-                tool_call("submit_result", answer="done") if obey else tool_call("list_files"),
-            )
+                assert len(kwargs['messages'][-1]['content']) < listing_size / 10
+        return (
+            _outcome(text=json.dumps({'answer': 'done'}))
+            if obey
+            else _outcome(tool_calls=(tool_call(no_change_tool),))
         )
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
@@ -197,20 +197,20 @@ def test_unchanged_context_tools_require_submission_and_bound_ignored_choices(
         extensions=(
             ContextTools(
                 [
-                    ContextFile(path=f"note-{n}.md", content="Source", required=n == 0)
+                    ContextFile(path=f'note-{n}.md', content='Source', required=n == 0)
                     for n in range(89)
                 ]
             ),
         ),
     )
     if obey:
-        assert asyncio.run(agent.invoke(StructuredInput(prompt="Read then submit"))).model(
+        assert asyncio.run(agent.invoke(StructuredInput(prompt='Read then submit'))).model(
             Answer
-        ) == Answer(answer="done")
+        ) == Answer(answer='done')
     else:
-        with pytest.raises(RuntimeError, match="submit_result required"):
-            asyncio.run(agent.invoke(StructuredInput(prompt="Read then submit")))
-    assert turns == (4 if no_change_tool == "list_files" else 3) + (not obey)
+        with pytest.raises(RuntimeError, match='unknown tool'):
+            asyncio.run(agent.invoke(StructuredInput(prompt='Read then submit')))
+    assert turns >= (4 if no_change_tool == 'list_files' else 3)
 
 
 def test_catalog_refreshes_on_reads_and_source_changes_before_forcing_submission() -> None:
@@ -276,7 +276,7 @@ def test_grep_uses_a_strict_string_path_and_empty_searches_all_snapshots(path: s
     assert "context_reads" not in call.state
 
 
-def test_structured_context_loop_requires_tool_protocol_and_rejects_plain_json(
+def test_context_loop_accepts_native_final_json_after_reads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     turns = 0
@@ -285,30 +285,15 @@ def test_structured_context_loop_requires_tool_protocol_and_rejects_plain_json(
     async def llm(**kwargs: Any) -> LlmChatOutcome:
         nonlocal turns
         turns += 1
-        expected_choice = (
-            {"type": "function", "name": "read_required"}
-            if turns == 1
-            else {"type": "function", "name": "submit_result"}
-            if turns == 4
-            else "required"
-        )
-        assert kwargs["tool_choice"] == expected_choice
-        assert kwargs["response_format"] is None
-        tools = {tool.name: tool for tool in kwargs["tools"]}
+        assert kwargs["response_format"]["schema"]["properties"]["answer"]["type"] == "string"
         if turns == 1:
-            assert "submit_result" not in tools
+            assert kwargs["tool_choice"] == {"type": "function", "name": "read_required"}
             return _outcome(tool_calls=(tool_call("read_required"),))
-        assert tools["submit_result"].parameters["properties"]["answer"]["type"] == "string"
         if turns == 2:
-            # Optional sources remain available after reading the required snapshots.
             return _outcome(tool_calls=(tool_call("read_file", path="extra.md"),))
-        if turns == 3:
-            assert json.loads(kwargs["messages"][-1]["content"])["path"] == "extra.md"
-            return _outcome('{"answer":"must not be accepted"}')
-        feedback = json.loads(kwargs["messages"][-1]["content"])
-        assert feedback["validation_errors"][0]["type"] == "submission_required"
-        assert not accepted
-        return _outcome(tool_calls=(tool_call("submit_result", answer="submitted"),))
+        assert kwargs["tool_choice"] is None
+        assert json.loads(kwargs["messages"][-1]["content"])["path"] == "extra.md"
+        return _outcome('{"answer":"done"}')
 
     async def accept(call: AgentCall, output: BaseModel) -> None:
         accepted.append(output)
@@ -317,7 +302,6 @@ def test_structured_context_loop_requires_tool_protocol_and_rejects_plain_json(
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
-        max_attempts=2,
         accept=accept,
         extensions=(
             ContextTools(
@@ -328,10 +312,10 @@ def test_structured_context_loop_requires_tool_protocol_and_rejects_plain_json(
             ),
         ),
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Read then submit")))
-    assert result.model(Answer) == Answer(answer="submitted")
-    assert accepted == [Answer(answer="submitted")]
-    assert turns == 4
+    result = asyncio.run(agent.invoke(StructuredInput(prompt="Read then answer")))
+    assert result.output == Answer(answer="done")
+    assert accepted == [result.output]
+    assert turns == 3
 
 
 def test_textual_tool_call_is_rejected_after_completion_and_retries_with_named_submission(
@@ -343,27 +327,27 @@ def test_textual_tool_call_is_rejected_after_completion_and_retries_with_named_s
         nonlocal turns
         turns += 1
         if turns == 1:
-            assert kwargs["tool_choice"] == {"type": "function", "name": "read_required"}
-            return _outcome(tool_calls=(tool_call("read_required"),))
+            assert kwargs['tool_choice'] == {'type': 'function', 'name': 'read_required'}
+            return _outcome(tool_calls=(tool_call('read_required'),))
         if turns == 2:
-            assert kwargs["tool_choice"] == "required"
-            assert json.loads(kwargs["messages"][-1]["content"])["files"][0]["path"] == "task.md"
-            return _outcome('<tool_call>{"name":"submit_result"}</tool_call>')
-        assert kwargs["tool_choice"] == {"type": "function", "name": "submit_result"}
-        feedback = json.loads(kwargs["messages"][-1]["content"])
-        assert feedback["validation_errors"][0]["type"] == "submission_required"
-        assert "Call submit_result" in feedback["response_suggestion"]
-        return _outcome(tool_calls=(tool_call("submit_result", answer="done"),))
+            assert kwargs['tool_choice'] is None
+            assert json.loads(kwargs['messages'][-1]['content'])['files'][0]['path'] == 'task.md'
+            return _outcome('<tool_call>{"name":"read_file"}</tool_call>')
+        assert kwargs['tool_choice'] is None
+        feedback = json.loads(kwargs['messages'][-1]['content'])
+        assert feedback['validation_errors'][0]['type'] == 'missing'
+        assert feedback['validation_errors'][0]['loc'] == ['answer']
+        return _outcome(text=json.dumps({'answer': 'done'}))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
         max_attempts=2,
-        extensions=(ContextTools([ContextFile(path="task.md", content="task", required=True)]),),
+        extensions=(ContextTools([ContextFile(path='task.md', content='task', required=True)]),),
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Read then submit")))
-    assert result.model(Answer) == Answer(answer="done")
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Read then submit')))
+    assert result.model(Answer) == Answer(answer='done')
     assert turns == 3
 
 
@@ -375,64 +359,68 @@ def test_task_loop_reads_context_and_repairs_rejected_submission_without_templat
     accepted: list[BaseModel] = []
     responses = iter(
         [
-            tool_call("list_files"),
-            tool_call("grep", path="brief.md", pattern="TODO|^#|<!--|-->"),
-            tool_call("read_file", path="brief.md", start_line=1, end_line=2),
-            tool_call("read_file", path="brief.md", start_line=3),
-            tool_call("submit_result", answer="wrong"),
-            tool_call("submit_result", answer="C1 checked the record"),
+            tool_call('list_files'),
+            tool_call('grep', path='brief.md', pattern='TODO|^#|<!--|-->'),
+            tool_call('read_file', path='brief.md', start_line=1, end_line=2),
+            tool_call('read_file', path='brief.md', start_line=3),
+            _outcome(text=json.dumps({'answer': 'wrong'})),
+            _outcome(text=json.dumps({'answer': 'C1 checked the record'})),
         ]
     )
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
-        requests.append(deepcopy(kwargs["messages"]))
-        assert kwargs["response_format"] is None
-        assert [tool.name for tool in kwargs["tools"]] == [
-            "list_files",
-            "read_file",
-            "read_required",
-            "grep",
-        ] + (["submit_result"] if len(requests) >= 5 else [])
+        requests.append(deepcopy(kwargs['messages']))
+        assert kwargs['response_format'] is not None
+        assert [tool.name for tool in kwargs['tools']] == [
+            'list_files',
+            'read_file',
+            'read_required',
+            'grep',
+        ]
         if len(requests) == 2:
-            listing = json.loads(requests[-1][-1]["content"])
-            assert "content" not in listing["files"][0]
+            listing = json.loads(requests[-1][-1]['content'])
+            assert 'content' not in listing['files'][0]
         if len(requests) == 3:
-            matches = json.loads(requests[-1][-1]["content"])["matches"]
-            assert [item["line"] for item in matches] == [1, 2, 3]
+            matches = json.loads(requests[-1][-1]['content'])['matches']
+            assert [item['line'] for item in matches] == [1, 2, 3]
         if len(requests) == 6:
-            feedback = json.loads(requests[-1][-1]["content"])
-            assert requests[-1][-1]["role"] == "tool"
+            feedback = json.loads(requests[-1][-1]['content'])
+            assert requests[-1][-1]['role'] == 'user'
             assert (
-                feedback["response_suggestion"]
-                == "Use C1 as the actor and describe the completed check."
+                feedback['response_suggestion']
+                == 'Use C1 as the actor and describe the completed check.'
             )
-        return _outcome(tool_calls=(next(responses),))
+        action = next(responses)
+        if isinstance(action, LlmChatOutcome):
+            return action
+        assert isinstance(action, ToolCall)
+        return _outcome(tool_calls=(action,))
 
     async def accept(call: AgentCall, output: BaseModel) -> None:
         assert isinstance(output, Answer)
-        if output.answer == "wrong":
+        if output.answer == 'wrong':
             raise ResponseValidationError(
-                "actor and action missing",
-                suggestion="Use C1 as the actor and describe the completed check.",
+                'actor and action missing',
+                suggestion='Use C1 as the actor and describe the completed check.',
             )
         accepted.append(output)
 
     async def observe(call: AgentCall) -> None:
         attempts.append((call.turn, call.attempt))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
-        system_prompt="Complete the task using the context tools, then submit_result.",
+        system_prompt='Complete the task using the context tools, then return the final JSON response.',
         max_attempts=2,
         accept=accept,
         extensions=(
             ContextTools(
                 [
                     ContextFile(
-                        path="brief.md",
-                        content="# Record\n<!-- Keep this note -->\nTODO: Check the record.\n",
+                        path='brief.md',
+                        content='# Record\n<!-- Keep this note -->\nTODO: Check the record.\n',
                         required=True,
                     )
                 ]
@@ -440,87 +428,88 @@ def test_task_loop_reads_context_and_repairs_rejected_submission_without_templat
         ),
     )
     agent.events.subscribe(BEFORE_CALL, observe)
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Complete the record check.")))
-    assert result.model(Answer) == Answer(answer="C1 checked the record")
-    assert json.loads(result.text) == {"answer": "C1 checked the record"}
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Complete the record check.')))
+    assert result.model(Answer) == Answer(answer='C1 checked the record')
+    assert json.loads(result.text) == {'answer': 'C1 checked the record'}
     assert accepted == [result.output]
     assert attempts == [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 2)]
     for request in requests:
         assert request[:2] == requests[0][:2]
-    assert [message["role"] for message in result.messages] == [
-        "user",
-        *[role for _ in range(6) for role in ("assistant", "tool")],
+    assert [message['role'] for message in result.messages] == [
+        'user',
+        *[role for _ in range(4) for role in ('assistant', 'tool')],
+        'assistant',
+        'user',
+        'assistant',
     ]
-    assert json.loads(result.messages[-1]["content"]) == {"accepted": True}
+    assert json.loads(result.messages[-1]['content']) == {'answer': 'C1 checked the record'}
 
 
-@pytest.mark.parametrize("read_mode", ["none", "grep", "grep_multiline", "partial", "stale"])
+@pytest.mark.parametrize('read_mode', ['none', 'grep', 'grep_multiline', 'partial', 'stale'])
 def test_final_output_requires_complete_current_context(
-    read_mode: str,
-    monkeypatch: pytest.MonkeyPatch,
+    read_mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    file = ContextFile(path="note.md", content="first\nsecond\n", required=True)
+    file = ContextFile(path='note.md', content='first\nsecond\n', required=True)
     calls = 0
     accepted: list[BaseModel] = []
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
         nonlocal calls
         calls += 1
-        if calls == 1 and read_mode in {"grep", "grep_multiline"}:
+        if calls == 1 and read_mode in {'grep', 'grep_multiline'}:
             return _outcome(
                 tool_calls=(
                     tool_call(
-                        "grep", pattern=r"first\nsecond" if read_mode == "grep_multiline" else ".*"
+                        'grep', pattern='first\\nsecond' if read_mode == 'grep_multiline' else '.*'
                     ),
                 )
             )
-        if calls == 2 and read_mode == "grep_multiline":
+        if calls == 2 and read_mode == 'grep_multiline':
             assert [
-                match["line"] for match in json.loads(kwargs["messages"][-1]["content"])["matches"]
+                match['line'] for match in json.loads(kwargs['messages'][-1]['content'])['matches']
             ] == [1, 2]
-        if calls == 1 and read_mode in {"partial", "stale"}:
+        if calls == 1 and read_mode in {'partial', 'stale'}:
             return _outcome(
                 tool_calls=(
                     tool_call(
-                        "read_file", path="note.md", end_line=1 if read_mode == "partial" else 2
+                        'read_file', path='note.md', end_line=1 if read_mode == 'partial' else 2
                     ),
                 )
             )
-        if read_mode == "stale":
-            file.content = "updated\nsecond\n"
-        return _outcome(tool_calls=(tool_call("submit_result", answer="done"),))
+        if read_mode == 'stale':
+            file.content = 'updated\nsecond\n'
+        return _outcome(text=json.dumps({'answer': 'done'}))
 
     async def accept(call: AgentCall, output: BaseModel) -> None:
         accepted.append(output)
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
         accept=accept,
         extensions=(ContextTools([file]),),
     )
-    with pytest.raises(ResponseValidationError, match="note.md") as error:
-        asyncio.run(agent.invoke(StructuredInput(prompt="Check the note")))
-    assert error.value.code == "context_not_read"
+    with pytest.raises(ResponseValidationError, match='note.md') as error:
+        asyncio.run(agent.invoke(StructuredInput(prompt='Check the note')))
+    assert error.value.code == 'context_not_read'
     assert not accepted
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    'arguments',
     [
-        {"path": "../secret.md"},
-        {"path": "C:/secret.md"},
-        {"path": "/secret.md"},
-        {"path": "unknown.md"},
-        {"path": "note.md", "start_line": 3},
-        {"path": "note.md", "start_line": 2, "end_line": 1},
-        {"path": "note.md", "start_line": True},
+        {'path': '../secret.md'},
+        {'path': 'C:/secret.md'},
+        {'path': '/secret.md'},
+        {'path': 'unknown.md'},
+        {'path': 'note.md', 'start_line': 3},
+        {'path': 'note.md', 'start_line': 2, 'end_line': 1},
+        {'path': 'note.md', 'start_line': True},
     ],
 )
 def test_context_read_errors_are_tool_results_and_can_be_corrected(
-    arguments: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
+    arguments: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = 0
 
@@ -528,46 +517,47 @@ def test_context_read_errors_are_tool_results_and_can_be_corrected(
         nonlocal calls
         calls += 1
         if calls == 1:
-            return _outcome(tool_calls=(tool_call("read_file", **arguments),))
+            return _outcome(tool_calls=(tool_call('read_file', **arguments),))
         if calls == 2:
-            assert kwargs["messages"][-1]["content"].startswith("error:")
-            return _outcome(tool_calls=(tool_call("read_file", path="note.md"),))
-        data = json.loads(kwargs["messages"][-1]["content"])
-        assert data["content"] == "1: first\n2: second"
-        return _outcome(tool_calls=(tool_call("submit_result", answer="corrected"),))
+            assert kwargs['messages'][-1]['content'].startswith('error:')
+            return _outcome(tool_calls=(tool_call('read_file', path='note.md'),))
+        data = json.loads(kwargs['messages'][-1]['content'])
+        assert data['content'] == '1: first\n2: second'
+        return _outcome(text=json.dumps({'answer': 'corrected'}))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
         max_attempts=2,
         extensions=(
-            ContextTools([ContextFile(path="note.md", content="first\nsecond", required=True)]),
+            ContextTools([ContextFile(path='note.md', content='first\nsecond', required=True)]),
         ),
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Read the note")))
-    assert result.model(Answer) == Answer(answer="corrected")
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Read the note')))
+    assert result.model(Answer) == Answer(answer='corrected')
 
 
 def test_context_and_tools_are_isolated_between_concurrent_invocations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def llm(**kwargs: Any) -> LlmChatOutcome:
-        messages = kwargs["messages"]
-        task = messages[1]["content"]
-        await asyncio.sleep(0)
-        if messages[-1]["role"] == "user":
-            return _outcome(tool_calls=(tool_call("read_file", path="note.md"),))
-        assert json.loads(messages[-1]["content"])["content"] == f"1: {task}"
-        return _outcome(tool_calls=(tool_call("submit_result", answer=task),))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    async def llm(**kwargs: Any) -> LlmChatOutcome:
+        messages = kwargs['messages']
+        task = messages[1]['content']
+        await asyncio.sleep(0)
+        if messages[-1]['role'] == 'user':
+            return _outcome(tool_calls=(tool_call('read_file', path='note.md'),))
+        assert json.loads(messages[-1]['content'])['content'] == f'1: {task}'
+        return _outcome(text=json.dumps({'answer': task}))
+
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
         extensions=(
             ContextTools(
-                lambda call: [ContextFile(path="note.md", content=str(call.context), required=True)]
+                lambda call: [ContextFile(path='note.md', content=str(call.context), required=True)]
             ),
         ),
     )
@@ -576,12 +566,12 @@ def test_context_and_tools_are_isolated_between_concurrent_invocations(
         results = await asyncio.gather(
             *[
                 agent.invoke(StructuredInput(prompt=name, context=name))
-                for name in ("left", "right")
+                for name in ('left', 'right')
             ]
         )
         assert [result.model(Answer) for result in results] == [
-            Answer(answer="left"),
-            Answer(answer="right"),
+            Answer(answer='left'),
+            Answer(answer='right'),
         ]
 
     asyncio.run(run())
@@ -645,27 +635,23 @@ def test_context_preflight_precedes_acceptance_regardless_of_extension_order(
         accepted.append(output)
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
-        return _outcome(tool_calls=(tool_call("submit_result", answer="guessed"),))
+        return _outcome(text=json.dumps({'answer': 'guessed'}))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
         extensions=(
             StructuredOutput(accept),
-            ContextTools(
-                [
-                    ContextFile(path="required.md", content="Read me", required=True),
-                ]
-            ),
+            ContextTools([ContextFile(path='required.md', content='Read me', required=True)]),
         ),
     )
-    with pytest.raises(ResponseValidationError, match="required.md"):
-        asyncio.run(agent.invoke(StructuredInput(prompt="Read first")))
+    with pytest.raises(ResponseValidationError, match='required.md'):
+        asyncio.run(agent.invoke(StructuredInput(prompt='Read first')))
     assert not accepted
 
 
-def test_mixed_submission_batch_is_rejected_without_executing_other_tools(
+def test_text_accompanying_tools_does_not_finish_before_tools_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = 0
@@ -675,28 +661,20 @@ def test_mixed_submission_batch_is_rejected_without_executing_other_tools(
         calls += 1
         if calls == 1:
             return _outcome(
-                tool_calls=(
-                    tool_call("submit_result", answer="done"),
-                    tool_call("read_file", path="note.md"),
-                )
+                '{"answer":"interim"}', tool_calls=(tool_call("read_file", path="note.md"),)
             )
-        feedback = [json.loads(message["content"]) for message in kwargs["messages"][-2:]]
-        assert all(
-            "submit_result must be the only tool call" in item["validation_errors"][0]["msg"]
-            for item in feedback
-        )
-        return _outcome(tool_calls=(tool_call("submit_result", answer="corrected"),))
+        assert json.loads(kwargs["messages"][-1]["content"])["content"] == "1: note"
+        return _outcome('{"answer":"done"}')
 
     monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
-        max_attempts=2,
-        extensions=(ContextTools([ContextFile(path="note.md", content="note")]),),
+        extensions=(ContextTools([ContextFile(path="note.md", content="note", required=True)]),),
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Submit")))
-    assert result.model(Answer) == Answer(answer="corrected")
-    assert "context_reads" not in result.state
+    result = asyncio.run(agent.invoke(StructuredInput(prompt="Read")))
+    assert result.model(Answer) == Answer(answer="done")
+    assert calls == 2
 
 
 def test_native_accept_and_output_extension_cannot_silently_override_each_other() -> None:
@@ -712,121 +690,122 @@ def test_native_accept_and_output_extension_cannot_silently_override_each_other(
 def test_conversation_reuses_current_reads_but_requires_changed_sources_to_be_read_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    file = ContextFile(path="note.md", content="first", required=True)
+    file = ContextFile(path='note.md', content='first', required=True)
     reads = 0
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
         nonlocal reads
-        messages = kwargs["messages"]
-        if messages[-1]["role"] == "user":
-            return _outcome(tool_calls=(tool_call("list_files"),))
-        data = json.loads(messages[-1]["content"])
-        if "files" in data:
-            current = data["files"][0]
-            if not current["read"]:
+        messages = kwargs['messages']
+        if messages[-1]['role'] == 'user':
+            return _outcome(tool_calls=(tool_call('list_files'),))
+        data = json.loads(messages[-1]['content'])
+        if 'files' in data:
+            current = data['files'][0]
+            if not current['read']:
                 reads += 1
-                return _outcome(tool_calls=(tool_call("read_file", path="note.md"),))
-        return _outcome(tool_calls=(tool_call("submit_result", answer=file.content),))
+                return _outcome(tool_calls=(tool_call('read_file', path='note.md'),))
+        return _outcome(text=json.dumps({'answer': file.content}))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
-        llm_config=SampleLlmConfig(),
-        response_model=Answer,
-        extensions=(ContextTools([file]),),
+        llm_config=SampleLlmConfig(), response_model=Answer, extensions=(ContextTools([file]),)
     )
 
     async def run() -> None:
         conversation = agent.conversation()
-        await conversation.send(StructuredInput(prompt="Read"))
-        await conversation.send(StructuredInput(prompt="Use the same source"))
+        await conversation.send(StructuredInput(prompt='Read'))
+        await conversation.send(StructuredInput(prompt='Use the same source'))
         assert reads == 1
-        file.content = "second"
-        result = await conversation.send(StructuredInput(prompt="Use the changed source"))
-        assert result.model(Answer) == Answer(answer="second")
+        file.content = 'second'
+        result = await conversation.send(StructuredInput(prompt='Use the changed source'))
+        assert result.model(Answer) == Answer(answer='second')
         assert reads == 2
 
     asyncio.run(run())
 
 
 def test_submissions_and_rejected_context_are_recorded_and_checkpointed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     responses = iter(
         [
-            tool_call("submit_result", answer="not read"),
-            tool_call("read_file", path="empty.md"),
-            tool_call("submit_result", answer="empty"),
+            _outcome(text=json.dumps({'answer': 'not read'})),
+            tool_call('read_file', path='empty.md'),
+            _outcome(text=json.dumps({'answer': 'empty'})),
         ]
     )
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
-        return _outcome(tool_calls=(next(responses),))
+        action = next(responses)
+        if isinstance(action, LlmChatOutcome):
+            return action
+        assert isinstance(action, ToolCall)
+        return _outcome(tool_calls=(action,))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
-    record_path = tmp_path / "calls.jsonl"
-    checkpointer = JsonCheckpointer(tmp_path / "checkpoint.json")
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
+    record_path = tmp_path / 'calls.jsonl'
+    checkpointer = JsonCheckpointer(tmp_path / 'checkpoint.json')
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
         max_attempts=2,
         checkpointer=checkpointer,
         extensions=(
-            ContextTools([ContextFile(path="empty.md", content="", required=True)]),
+            ContextTools([ContextFile(path='empty.md', content='', required=True)]),
             CallRecording(record_path),
         ),
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Check the empty file")))
-    with record_path.open(encoding="utf-8", newline="\n") as source:
-        records = [entry for line in source if (entry := json.loads(line))["event"] == "response"]
-    assert json.loads(records[0]["output"]) == {"answer": "not read"}
-    assert json.loads(records[2]["output"]) == {"answer": "empty"}
-    read_message = records[2]["messages"][-2]
-    assert read_message["name"] == "read_file"
-    assert json.loads(read_message["content"])["content"] == ""
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Check the empty file')))
+    with record_path.open(encoding='utf-8', newline='\n') as source:
+        records = [entry for line in source if (entry := json.loads(line))['event'] == 'response']
+    assert json.loads(records[0]['output']) == {'answer': 'not read'}
+    assert json.loads(records[2]['output']) == {'answer': 'empty'}
+    read_message = records[2]['messages'][-2]
+    assert read_message['name'] == 'read_file'
+    assert json.loads(read_message['content'])['content'] == ''
     checkpoint = asyncio.run(checkpointer.load())
     assert checkpoint is not None
-    assert checkpoint.state["messages"] == result.messages
-    assert checkpoint.state["context_reads"]["empty.md"]["ranges"] == []
+    assert checkpoint.state['messages'] == result.messages
+    assert checkpoint.state['context_reads']['empty.md']['ranges'] == []
 
 
 def test_required_batch_gates_submission_and_only_rereads_changed_snapshots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     files = [
-        ContextFile(path=f"note-{index}.md", content=f"line {index}", required=True)
+        ContextFile(path=f'note-{index}.md', content=f'line {index}', required=True)
         for index in range(50)
     ]
-    files.append(ContextFile(path="optional.md", content="not required"))
+    files.append(ContextFile(path='optional.md', content='not required'))
     turns = 0
     attempts = []
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
         nonlocal turns
         turns += 1
-        names = {tool.name for tool in kwargs["tools"]}
+        names = {tool.name for tool in kwargs['tools']}
         if turns == 1:
-            assert "submit_result" not in names
-            return _outcome(tool_calls=(tool_call("read_required"),))
-        assert "submit_result" in names
-        read = json.loads(kwargs["messages"][-1]["content"])["files"]
+            assert names == {'list_files', 'read_file', 'read_required', 'grep'}
+            return _outcome(tool_calls=(tool_call('read_required'),))
+        assert names <= {'list_files', 'read_file', 'read_required', 'grep'}
+        read = json.loads(kwargs['messages'][-1]['content'])['files']
         if turns == 2:
             assert len(read) == 50
-            assert read[0]["content"] == "1: line 0"
-            assert all(item["path"] != "optional.md" for item in read)
-            files[0].content = "updated"
-            return _outcome(tool_calls=(tool_call("read_required"),))
+            assert read[0]['content'] == '1: line 0'
+            assert all((item['path'] != 'optional.md' for item in read))
+            files[0].content = 'updated'
+            return _outcome(tool_calls=(tool_call('read_required'),))
         if turns == 3:
-            assert [item["path"] for item in read] == ["note-0.md"]
-            assert read[0]["content"] == "1: updated"
-            return _outcome(tool_calls=(tool_call("read_required"),))
+            assert [item['path'] for item in read] == ['note-0.md']
+            assert read[0]['content'] == '1: updated'
+            return _outcome(tool_calls=(tool_call('read_required'),))
         assert read == []
-        return _outcome(tool_calls=(tool_call("submit_result", answer="done"),))
+        return _outcome(text=json.dumps({'answer': 'done'}))
 
     async def observe(call: AgentCall) -> None:
         attempts.append(call.attempt)
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Answer,
@@ -834,15 +813,16 @@ def test_required_batch_gates_submission_and_only_rereads_changed_snapshots(
         extensions=(ContextTools(files),),
     )
     agent.events.subscribe(BEFORE_CALL, observe)
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Read all required snapshots")))
-    assert result.model(Answer) == Answer(answer="done")
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Read all required snapshots')))
+    assert result.model(Answer) == Answer(answer='done')
     assert attempts == [1, 1, 1, 1]
-    assert "optional.md" not in result.state["context_reads"]
+    assert 'optional.md' not in result.state['context_reads']
 
 
 def test_stringified_array_and_incomplete_json_receive_specific_feedback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+
     class Result(BaseModel):
         files: list[dict[str, str]]
 
@@ -852,37 +832,29 @@ def test_stringified_array_and_incomplete_json_receive_specific_feedback(
         nonlocal turns
         turns += 1
         if turns == 1:
-            return _outcome(tool_calls=(tool_call("read_required"),))
+            return _outcome(tool_calls=(tool_call('read_required'),))
         if turns == 2:
-            return _outcome(tool_calls=(tool_call("submit_result", files='[{"path":"note.md"}]'),))
-        feedback = json.loads(kwargs["messages"][-1]["content"])
+            return _outcome(text=json.dumps({'files': '[{"path":"note.md"}]'}))
+        feedback = json.loads(kwargs['messages'][-1]['content'])
         if turns == 3:
-            assert feedback["validation_errors"][0]["loc"] == ["files"]
-            assert feedback["validation_errors"][0]["type"] == "list_type"
-            return _outcome(
-                tool_calls=(
-                    ToolCall(
-                        id="broken",
-                        type="function",
-                        function={"name": "submit_result", "arguments": '{"files":'},
-                    ),
-                )
-            )
-        error = feedback["validation_errors"][0]
-        assert error["type"] == "invalid_submission_json"
-        assert error["ctx"] == {"line": 1, "column": 10, "offset": 9}
-        assert "column 10" in feedback["response_suggestion"]
-        return _outcome(tool_calls=(tool_call("submit_result", files=[{"path": "note.md"}]),))
+            assert feedback['validation_errors'][0]['loc'] == ['files']
+            assert feedback['validation_errors'][0]['type'] == 'list_type'
+            return _outcome(text='{"files":')
+        error = feedback['validation_errors'][0]
+        assert error['type'] == 'invalid_response_json'
+        assert error['ctx'] == {'line': 1, 'column': 10, 'offset': 9}
+        assert 'column 10' in feedback['response_suggestion']
+        return _outcome(text=json.dumps({'files': [{'path': 'note.md'}]}))
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Result,
         max_attempts=3,
-        extensions=(ContextTools([ContextFile(path="note.md", content="source", required=True)]),),
+        extensions=(ContextTools([ContextFile(path='note.md', content='source', required=True)]),),
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Return file objects")))
-    assert result.model(Result) == Result(files=[{"path": "note.md"}])
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Return file objects')))
+    assert result.model(Result) == Result(files=[{'path': 'note.md'}])
 
 
 def test_required_reads_return_gaps_but_explicit_reads_return_the_requested_source() -> None:

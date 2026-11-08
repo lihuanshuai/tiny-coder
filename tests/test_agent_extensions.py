@@ -93,15 +93,16 @@ def test_call_recording_preserves_rejected_output_and_resolves_each_input(
 def test_recording_links_model_validation_retry_and_each_tool_without_changing_messages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+
     class Read(BaseModel):
         path: str
 
     clock = [100.0]
-    calls, accepts = 0, 0
+    calls, accepts = (0, 0)
 
     async def read(state: Any, path: str) -> str:
         clock[0] += 0.75
-        return "source text"
+        return 'source text'
 
     async def llm(**kwargs: Any) -> LlmChatOutcome:
         nonlocal calls
@@ -109,28 +110,28 @@ def test_recording_links_model_validation_retry_and_each_tool_without_changing_m
         clock[0] += 2.0
         tools: tuple[tuple[str, dict[str, object]], ...]
         if calls == 1:
-            tools = (
-                ("read", {"path": "one.md"}),
-                ("read", {"path": 123}),
-                ("unknown", {}),
-            )
+            tools = (('read', {'path': 'one.md'}), ('read', {'path': 123}), ('unknown', {}))
         else:
-            # Execution metrics belong in the JSONL, not the model's tool results.
             assert not any(
-                "duration_ms" in message.get("content", "") for message in kwargs["messages"]
+                ('duration_ms' in message.get('content', '') for message in kwargs['messages'])
             )
-            tools = (("submit_result", {"summary": "done"}),)
+            return replace(
+                _outcome('{"summary":"done"}'),
+                llm={"done_reason": "stop", "prompt_eval_duration": 500_000_000},
+            )
         return replace(
-            _outcome(""),
+            _outcome(''),
             tool_calls=tuple(
-                ToolCall(
-                    id=f"tool-{calls}-{index}",
-                    type="function",
-                    function={"name": name, "arguments": json.dumps(arguments)},
+                (
+                    ToolCall(
+                        id=f'tool-{calls}-{index}',
+                        type='function',
+                        function={'name': name, 'arguments': json.dumps(arguments)},
+                    )
+                    for index, (name, arguments) in enumerate(tools)
                 )
-                for index, (name, arguments) in enumerate(tools)
             ),
-            llm={"done_reason": "tool_calls", "prompt_eval_duration": 500_000_000},
+            llm={'done_reason': 'tool_calls', 'prompt_eval_duration': 500000000},
         )
 
     async def accept(call: AgentCall, output: BaseModel) -> None:
@@ -138,51 +139,54 @@ def test_recording_links_model_validation_retry_and_each_tool_without_changing_m
         accepts += 1
         clock[0] += 0.25
         if accepts == 1:
-            raise ResponseValidationError("missing fact", suggestion="Add the missing fact.")
+            raise ResponseValidationError('missing fact', suggestion='Add the missing fact.')
 
-    monkeypatch.setattr("tiny_coder.structured_agent.perf_counter", lambda: clock[0])
-    monkeypatch.setattr("tiny_coder.tool_node.perf_counter", lambda: clock[0])
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
-    path = tmp_path / "calls.jsonl"
+    monkeypatch.setattr('tiny_coder.structured_agent.perf_counter', lambda: clock[0])
+    monkeypatch.setattr('tiny_coder.tool_node.perf_counter', lambda: clock[0])
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
+    path = tmp_path / 'calls.jsonl'
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Output,
-        tools=[Tool.from_model(Read, read, name="read")],
+        tools=[Tool.from_model(Read, read, name='read')],
         extensions=(RetryPolicy(3), CallRecording(path), StructuredOutput(accept)),
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Read then submit.")))
-    assert result.output == Output(summary="done")
-    entries = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    responses = [entry for entry in entries if entry["event"] == "response"]
-    finished = [entry for entry in entries if entry["event"] in {"call_finished", "failure"}]
-    tools = [entry for entry in entries if entry["event"] == "tool_finished"]
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Read then submit.')))
+    assert result.output == Output(summary='done')
+    entries = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    responses = [entry for entry in entries if entry['event'] == 'response']
+    finished = [entry for entry in entries if entry['event'] in {'call_finished', 'failure'}]
+    tools = [entry for entry in entries if entry['event'] == 'tool_finished']
     assert len(responses) == len(finished) == 3
-    assert [entry["status"] for entry in finished] == ["tools_requested", "retry", "accepted"]
-    assert [entry["call_id"] for entry in responses] == [entry["call_id"] for entry in finished]
-    assert len({entry["call_id"] for entry in responses}) == 3
-    assert [entry["attempt"] for entry in responses] == [1, 2, 3]
+    assert [entry['status'] for entry in finished] == ['tools_requested', 'retry', 'accepted']
+    assert [entry['call_id'] for entry in responses] == [entry['call_id'] for entry in finished]
+    assert len({entry['call_id'] for entry in responses}) == 3
+    assert [entry['attempt'] for entry in responses] == [1, 2, 3]
     for entry in responses:
-        assert entry["started_at"] and entry["completed_at"]
-        assert entry["client_wall_time_ms"] == 10.0
-        assert entry["llm"] == {"done_reason": "tool_calls", "prompt_eval_duration": 500_000_000}
+        assert entry['started_at'] and entry['completed_at']
+        assert entry['client_wall_time_ms'] == 10.0
+        assert entry['llm'] == {
+            'done_reason': 'tool_calls' if entry['turn'] == 1 else 'stop',
+            'prompt_eval_duration': 500000000,
+        }
     for entry in finished:
-        assert entry["timing"]["started_at"] and entry["timing"]["completed_at"]
-        assert entry["timing"]["phases_ms"]["model"] == 2000.0
-    assert finished[0]["timing"]["duration_ms"] == 2000.0
+        assert entry['timing']['started_at'] and entry['timing']['completed_at']
+        assert entry['timing']['phases_ms']['model'] == 2000.0
+    assert finished[0]['timing']['duration_ms'] == 2000.0
     for entry in finished[1:]:
-        assert entry["timing"]["phases_ms"]["validation"] == 250.0
-        assert entry["timing"]["duration_ms"] == 2250.0
-    assert finished[1]["timing"]["failed_phase"] == "validation"
-    assert finished[2]["timing"]["failed_phase"] is None
-    assert [entry["tool"]["status"] for entry in tools] == ["completed", "error", "error"]
-    assert [entry["tool"]["duration_ms"] for entry in tools] == [750.0, 0.0, 0.0]
-    assert [entry["tool"]["tool_call_id"] for entry in tools] == [
-        "tool-1-0",
-        "tool-1-1",
-        "tool-1-2",
+        assert entry['timing']['phases_ms']['validation'] == 250.0
+        assert entry['timing']['duration_ms'] == 2250.0
+    assert finished[1]['timing']['failed_phase'] == 'validation'
+    assert finished[2]['timing']['failed_phase'] is None
+    assert [entry['tool']['status'] for entry in tools] == ['completed', 'error', 'error']
+    assert [entry['tool']['duration_ms'] for entry in tools] == [750.0, 0.0, 0.0]
+    assert [entry['tool']['tool_call_id'] for entry in tools] == [
+        'tool-1-0',
+        'tool-1-1',
+        'tool-1-2',
     ]
-    assert all(entry["call_id"] == responses[0]["call_id"] for entry in tools)
-    assert "source text" not in json.dumps(tools)
+    assert all((entry['call_id'] == responses[0]['call_id'] for entry in tools))
+    assert 'source text' not in json.dumps(tools)
 
 
 @pytest.mark.parametrize("limit", [1, 3])
@@ -224,10 +228,10 @@ def test_failed_history_compaction_preserves_sources_successes_and_tool_pairs(
     attempts = []
 
     async def edit(state: Any, text: str) -> str:
-        if text.startswith("bad"):
-            return "error: copy source exactly"
-        state["reads"] = state.get("reads", 0) + 1
-        return "original source snapshot"
+        if text.startswith('bad'):
+            return 'error: copy source exactly'
+        state['reads'] = state.get('reads', 0) + 1
+        return 'original source snapshot'
 
     async def prepared(call: AgentCall) -> None:
         attempts.append(call.attempt)
@@ -235,42 +239,40 @@ def test_failed_history_compaction_preserves_sources_successes_and_tool_pairs(
     async def llm(**kwargs: Any) -> LlmChatOutcome:
         nonlocal calls
         calls += 1
-        messages = kwargs["messages"]
-        tool_calls = {tool["id"] for message in messages for tool in message.get("tool_calls", [])}
-        results = {message["tool_call_id"] for message in messages if message["role"] == "tool"}
-        assert tool_calls == results  # No orphan tool requests or replies.
-        assert messages[1]["content"] == "Edit the source."
+        messages = kwargs['messages']
+        tool_calls = {tool['id'] for message in messages for tool in message.get('tool_calls', [])}
+        results = {message['tool_call_id'] for message in messages if message['role'] == 'tool'}
+        assert tool_calls == results
+        assert messages[1]['content'] == 'Edit the source.'
         if calls >= 3:
-            assert "bad-1" not in tool_calls
-            assert "read-1" in tool_calls  # A successful call from a mixed batch survives.
+            assert 'bad-1' not in tool_calls
+            assert 'read-1' in tool_calls
         if calls == 5:
-            assert "bad-2" not in tool_calls
-            assert {"bad-3", "read-1", "read-2"} == tool_calls
-            assert sum(m.get("content") == "original source snapshot" for m in messages) == 2
+            assert 'bad-2' not in tool_calls
+            assert {'bad-3', 'read-1', 'read-2'} == tool_calls
+            assert sum((m.get('content') == 'original source snapshot' for m in messages)) == 2
         if calls == 1:
             requested = (
-                replace(_echo_call("read"), id="read-1"),
-                replace(_echo_call("bad" * 2000), id="bad-1"),
+                replace(_echo_call('read'), id='read-1'),
+                replace(_echo_call('bad' * 2000), id='bad-1'),
             )
         elif calls == 2:
-            requested = (replace(_echo_call("bad" * 2000), id="bad-2"),)
+            requested = (replace(_echo_call('bad' * 2000), id='bad-2'),)
         elif calls == 3:
-            requested = (replace(_echo_call("read"), id="read-2"),)
+            requested = (replace(_echo_call('read'), id='read-2'),)
         elif calls == 4:
-            requested = (replace(_echo_call("bad" * 2000), id="bad-3"),)
+            requested = (replace(_echo_call('bad' * 2000), id='bad-3'),)
         else:
             assert calls == 5
-            requested = (
-                ToolCall(
-                    id="submit",
-                    type="function",
-                    function={"name": "submit_result", "arguments": '{"summary":"done"}'},
-                ),
-            )
-        return _outcome(tool_calls=requested)
+            requested = (_outcome(text='{"summary":"done"}'),)
+        return (
+            requested[0]
+            if len(requested) == 1 and isinstance(requested[0], LlmChatOutcome)
+            else _outcome(tool_calls=requested)
+        )
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
-    path = tmp_path / "history.jsonl"
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm)
+    path = tmp_path / 'history.jsonl'
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Output,
@@ -279,14 +281,14 @@ def test_failed_history_compaction_preserves_sources_successes_and_tool_pairs(
         extensions=(CallRecording(path),),
     )
     agent.events.subscribe(BEFORE_CALL, prepared)
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Edit the source.")))
-    assert result.output == Output(summary="done")
-    assert result.state["reads"] == 2
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Edit the source.')))
+    assert result.output == Output(summary='done')
+    assert result.state['reads'] == 2
     assert attempts == [1, 2, 3, 3, 4]
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    raw = [record for record in records if record["event"] == "response"]
-    assert json.loads(raw[0]["messages"][-1]["tool_calls"][1]["function"]["arguments"]) == {
-        "text": "bad" * 2000
+    records = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    raw = [record for record in records if record['event'] == 'response']
+    assert json.loads(raw[0]['messages'][-1]['tool_calls'][1]['function']['arguments']) == {
+        'text': 'bad' * 2000
     }
 
 
@@ -328,15 +330,16 @@ def test_recording_keeps_final_failure_and_cancellation_timings(
     assert len(entries) == (2 if failure == "validation" else 1)
 
 
-@pytest.mark.parametrize("value", ['[{"summary":"done"}', '[{"summary": "unterminated}'])
+@pytest.mark.parametrize('value', ['[{"summary":"done"}', '[{"summary": "unterminated}'])
 def test_malformed_container_retry_reports_syntax_and_omits_bad_history_argument(
     value: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+
     class ContainerOutput(BaseModel):
         summary: str
         entries: list[Output]
 
-    rejected = json.dumps({"summary": "keep this", "entries": value})
+    rejected = json.dumps({'summary': 'keep this', 'entries': value})
     calls = 0
     accepted: list[BaseModel] = []
 
@@ -349,37 +352,27 @@ def test_malformed_container_retry_reports_syntax_and_omits_bad_history_argument
         if calls == 1:
             arguments = rejected
         else:
-            messages = kwargs["messages"]
-            arguments_in_history = json.loads(
-                messages[-2]["tool_calls"][0]["function"]["arguments"]
-            )
-            assert arguments_in_history == {"summary": "keep this"}
-            feedback = json.loads(messages[-1]["content"])
-            detail = feedback["validation_errors"][0]
-            assert detail["loc"] == ["entries"]
-            diagnostic = detail["ctx"]["container_json_error"]
-            assert diagnostic["field"] == "entries"
-            assert diagnostic["expected"] == "array"
-            assert len(diagnostic["excerpt"]) <= 120
-            suggestion = feedback["response_suggestion"]
-            assert "Field `entries`" in suggestion
+            messages = kwargs['messages']
+            arguments_in_history = json.loads(messages[-2]['content'])
+            assert arguments_in_history == json.loads(rejected)
+            feedback = json.loads(messages[-1]['content'])
+            detail = feedback['validation_errors'][0]
+            assert detail['loc'] == ['entries']
+            diagnostic = detail['ctx']['container_json_error']
+            assert diagnostic['field'] == 'entries'
+            assert diagnostic['expected'] == 'array'
+            assert len(diagnostic['excerpt']) <= 120
+            suggestion = feedback['response_suggestion']
+            assert 'Field `entries`' in suggestion
             assert f"column {diagnostic['column']}" in suggestion
-            assert "closing ]" in suggestion
-            assert "escape string contents only once" in suggestion
+            assert 'closing ]' in suggestion
+            assert 'escape string contents only once' in suggestion
             assert accepted == []
             arguments = '{"summary":"keep this","entries":[{"summary":"done"}]}'
-        return _outcome(
-            tool_calls=(
-                ToolCall(
-                    id=f"submit-{calls}",
-                    type="function",
-                    function={"name": "submit_result", "arguments": arguments},
-                ),
-            )
-        )
+        return _outcome(text=arguments)
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm_call)
-    record = tmp_path / "calls.jsonl"
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm_call)
+    record = tmp_path / 'calls.jsonl'
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=ContainerOutput,
@@ -387,13 +380,13 @@ def test_malformed_container_retry_reports_syntax_and_omits_bad_history_argument
         extensions=(CallRecording(record), StructuredOutput(accept)),
         max_attempts=2,
     )
-    result = asyncio.run(agent.invoke(StructuredInput(prompt="Complete the entries.")))
-    assert result.output == ContainerOutput(summary="keep this", entries=[Output(summary="done")])
+    result = asyncio.run(agent.invoke(StructuredInput(prompt='Complete the entries.')))
+    assert result.output == ContainerOutput(summary='keep this', entries=[Output(summary='done')])
     assert calls == 2 and accepted == [result.output]
-    with record.open(encoding="utf-8", newline="\n") as source:
-        records = [entry for line in source if (entry := json.loads(line))["event"] == "response"]
-    assert records[0]["output"] == rejected
-    assert records[0]["messages"][-1]["tool_calls"][0]["function"]["arguments"] == rejected
+    with record.open(encoding='utf-8', newline='\n') as source:
+        records = [entry for line in source if (entry := json.loads(line))['event'] == 'response']
+    assert records[0]['output'] == rejected
+    assert records[0]['messages'][-1]['content'] == rejected
 
 
 def test_structured_output_works_with_plain_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1268,31 +1261,23 @@ def test_prompt_and_output_extensions_preserve_tool_rounds_and_checkpoints(
     calls: list[list[dict[str, Any]]] = []
 
     async def llm_call(**kwargs: Any) -> LlmChatOutcome:
-        calls.append(kwargs["messages"])
+        calls.append(kwargs['messages'])
         if len(calls) == 1:
-            return _outcome(tool_calls=(_echo_call("hello"),))
-        return _outcome(
-            tool_calls=(
-                ToolCall(
-                    id="submit",
-                    type="function",
-                    function={"name": "submit_result", "arguments": '{"summary":"done"}'},
-                ),
-            )
-        )
+            return _outcome(tool_calls=(_echo_call('hello'),))
+        return _outcome(text='{"summary":"done"}')
 
-    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm_call)
+    monkeypatch.setattr('tiny_coder.structured_agent.stream_llm_chat', llm_call)
     agent = create_structured_agent(
         llm_config=SampleLlmConfig(),
         response_model=Output,
         tools=[echo_tool],
-        checkpointer=JsonCheckpointer(tmp_path / "checkpoint.json"),
-        extensions=(JinjaPrompt("system", "prompt"), StructuredOutput()),
+        checkpointer=JsonCheckpointer(tmp_path / 'checkpoint.json'),
+        extensions=(JinjaPrompt('system', 'prompt'), StructuredOutput()),
     )
     result = asyncio.run(agent.invoke(StructuredInput(context=object())))
-    assert result.output == Output(summary="done")
-    assert [message["role"] for message in calls[1]] == ["system", "user", "assistant", "tool"]
-    assert calls[1][-1]["content"] == "echo:hello"
+    assert result.output == Output(summary='done')
+    assert [message['role'] for message in calls[1]] == ['system', 'user', 'assistant', 'tool']
+    assert calls[1][-1]['content'] == 'echo:hello'
 
 
 @pytest.mark.parametrize("absolute", [False, True])

@@ -11,29 +11,12 @@ from typing import Annotated
 from pydantic import Field
 
 from tiny_coder.context_tools import acknowledge_context_write
-from tiny_coder.line_edit import numbered_text, text_lines, text_revision
+from tiny_coder.line_edit import text_lines, text_revision
 from tiny_coder.state import State
 
 FilePath = Annotated[str, Field(min_length=1)]
 FileContent = Annotated[str, Field(min_length=1)]
 FileRevision = Annotated[str, Field(min_length=1)]
-InsertionLine = Annotated[int, Field(ge=1, strict=True)]
-ReplacementStart = Annotated[
-    int,
-    Field(ge=1, strict=True, description="First line to replace, 1-based in the latest revision."),
-]
-ReplacementCount = Annotated[
-    int,
-    Field(
-        ge=1,
-        strict=True,
-        description="Number of complete lines to replace, including blank lines; not the ending line number.",
-    ),
-]
-
-
-class IneffectiveReplacementError(ValueError):
-    """A range replacement that leaves the working copy unchanged."""
 
 
 class _FileContents(Mapping[str, str]):
@@ -123,158 +106,38 @@ class TemporaryFileTools:
         with self._paths[path].open("w", encoding="utf-8", newline="\n") as target:
             target.write(content)
 
-    async def _accept(
-        self, state: State, path: str, content: str, *, start: int = 1, removed: int | None = None
+    async def write_file(
+        self, state: State, path: FilePath, content: FileContent, expected_revision: FileRevision
     ) -> str:
+        """Validate and save complete content to the current temporary copy.
+
+        Callers perform local or structured edits before passing the resulting
+        content. Revision and domain validation run before any write.
+        """
         source = self.read(path)
+        current = text_revision(source)
+        if expected_revision != current:
+            self.recovery_path = path
+            raise ValueError(
+                f"write_file {path}: expected_revision is stale. Read this "
+                f"working copy again and use revision {current}; no change applied. "
+                "Earlier successful edits remain."
+            )
         if self.validate is not None:
             await self.validate(state, path, content)
         self._write(path, content)
         self.written.add(path)
         self.recovery_path = None
-        # An edit of a fully read source is known to the model from its arguments.
         acknowledge_context_write(state, path, source, content)
-        return self._result(
-            path,
-            changed=source != content,
-            start=start,
-            removed=len(text_lines(source)) if removed is None else removed,
-            line_delta=len(text_lines(content)) - len(text_lines(source)),
-        )
-
-    def _result(
-        self, path: str, *, changed: bool, start: int, removed: int, line_delta: int
-    ) -> str:
-        content = self.read(path)
-        total_lines = len(text_lines(content))
-        added = removed + line_delta
-        context_start = max(1, start + added - 2)
-        context_end = min(total_lines, start + added + 1)
-        result = {
-            "path": path,
-            "applied": True,
-            "temporary": True,
-            "changed": changed,
-            "revision": text_revision(content),
-            "total_lines": total_lines,
-            "chars": len(content),
-            "edit": {
-                "start_line": start,
-                "removed_lines": removed,
-                "added_lines": added,
-                "line_delta": line_delta,
-                "following_old_line": start + removed,
-                "following_new_line": start + added,
-            },
-            "context": {
-                "start_line": context_start,
-                "end_line": context_end,
-                "content": numbered_text(content, start_line=context_start, end_line=context_end),
-            },
-        }
         return json.dumps(
-            result,
+            {
+                "path": path,
+                "applied": True,
+                "temporary": True,
+                "changed": source != content,
+                "revision": text_revision(content),
+                "total_lines": len(text_lines(content)),
+                "chars": len(content),
+            },
             ensure_ascii=False,
         )
-
-    async def replace_range(
-        self,
-        state: State,
-        path: FilePath,
-        old_start: ReplacementStart,
-        old_count: ReplacementCount,
-        new_text: str,
-        expected_revision: FileRevision,
-    ) -> str:
-        """Replace complete lines at an exact revision and return bounded updated context.
-
-        Use line numbers and revision from the latest read or successful edit.
-        The result maps the following old line to its new position via line_delta.
-        Stale revisions and out-of-bounds ranges never change the working copy.
-        """
-        source = self.read(path)
-        lines = text_lines(source)
-        if expected_revision != text_revision(source):
-            self.recovery_path = path
-            raise ValueError(
-                f"replace_range {path}: expected_revision is stale. Read {path} near "
-                f"line {old_start} and use its latest revision and line numbers. "
-                "No change applied; earlier successful edits remain."
-            )
-        if old_start < 1 or old_count < 1 or old_start + old_count - 1 > len(lines):
-            self.recovery_path = path
-            raise ValueError(
-                f"replace_range {path}: requested start={old_start}, count={old_count}; "
-                f"use a complete range within lines 1..{len(lines)}. Read {path} near "
-                "the intended section and correct the range. No change applied."
-            )
-        replacement = new_text
-        if replacement and lines[old_start + old_count - 2].endswith("\n"):
-            replacement = replacement.rstrip("\n") + "\n"
-        updated = (
-            "".join(lines[: old_start - 1])
-            + replacement
-            + "".join(lines[old_start + old_count - 1 :])
-        )
-        if updated == source:
-            raise IneffectiveReplacementError(
-                f"replace_range {path}: lines {old_start}..{old_start + old_count - 1} "
-                "already contain new_text. Omit this edit; continue pending edits or "
-                "submit_result if finished. No change applied."
-            )
-        return await self._accept(state, path, updated, start=old_start, removed=old_count)
-
-    async def insert_text(
-        self,
-        state: State,
-        path: FilePath,
-        before_line: InsertionLine,
-        content: FileContent,
-        expected_revision: FileRevision,
-    ) -> str:
-        """Insert new complete lines before before_line in the latest temporary copy.
-
-        Use total_lines + 1 to append. Pass only new text, not existing source.
-        expected_revision must match this file's current revision.
-        """
-        source = self.read(path)
-        if expected_revision != text_revision(source):
-            raise ValueError(
-                f"insert_text {path}: expected_revision is stale. Read the latest working "
-                "copy and use its revision and line numbers; no change applied."
-            )
-        lines = text_lines(source)
-        if not 1 <= before_line <= len(lines) + 1:
-            raise ValueError(
-                f"insert_text {path}: before_line must be between 1 and {len(lines) + 1}; "
-                "use total_lines + 1 to append. No change applied."
-            )
-        if not content.strip():
-            raise ValueError("insert_text: content must contain new text, not only whitespace")
-        prefix = "".join(lines[: before_line - 1])
-        if prefix and not prefix.endswith("\n"):
-            prefix += "\n"
-        inserted = content if content.endswith("\n") else content + "\n"
-        return await self._accept(
-            state,
-            path,
-            prefix + inserted + "".join(lines[before_line - 1 :]),
-            start=before_line,
-            removed=0,
-        )
-
-    async def write_file(
-        self, state: State, path: FilePath, content: FileContent, expected_revision: FileRevision
-    ) -> str:
-        """Write complete content to a temporary working copy.
-
-        expected_revision must match its latest read revision. Validation precedes
-        writing; original files remain unchanged.
-        """
-        current = text_revision(self.read(path))
-        if expected_revision != current:
-            raise ValueError(
-                f"write_file {path}: expected_revision is stale. Read this "
-                f"working copy again and use revision {current}; no change applied."
-            )
-        return await self._accept(state, path, content)

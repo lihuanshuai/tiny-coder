@@ -17,7 +17,7 @@ from pydantic_core import ErrorDetails
 
 from tiny_coder.apply_patch import resolve_agent_file_path, resolve_agent_root
 from tiny_coder.eventbus import EventBus
-from tiny_coder.json_utils import JsonStringFieldStreamer, load_json_object
+from tiny_coder.json_utils import JsonStringFieldStreamer
 from tiny_coder.llm import IncompleteResponseError, LlmConfig, parse_structured
 from tiny_coder.structured_agent import (
     AFTER_CALL,
@@ -27,12 +27,10 @@ from tiny_coder.structured_agent import (
     CALL_STARTED,
     CHUNK_RECEIVED,
     RESPONSE_RECEIVED,
-    SUBMIT_RESULT,
     TOOL_FINISHED,
     AgentCall,
     AgentExtension,
 )
-from tiny_coder.tool_arguments import ToolArgumentsError, validate_tool_payload
 
 _T = TypeVar("_T")
 
@@ -327,60 +325,31 @@ class StructuredOutput(AgentExtension):
     def register(self, events: EventBus) -> None:
         events.subscribe(AFTER_CALL, self.parse)
 
-    def validate_arguments(self, call: AgentCall, output: BaseModel) -> None:
-        if call.submission is None or call.response_format is None:
-            return
-        try:
-            validate_tool_payload(
-                SUBMIT_RESULT,
-                call.response_format["schema"],
-                call.response_text,
-                defaults=output.model_dump(mode="json", by_alias=True),
-            )
-        except ToolArgumentsError as error:
-            raise ResponseValidationError(
-                str(error),
-                code="invalid_tool_arguments",
-                context=error.feedback,
-                suggestion=error.suggestion,
-            ) from error
-
     async def parse(self, call: AgentCall) -> None:
         assert call.outcome is not None
-        if call.outcome.tool_calls and call.submission is None:
+        if call.outcome.tool_calls:
             return
         if call.response_model is None:
             raise ValueError("structured output requires a response_model")
-        if call.tools and call.submission is None:
-            raise ResponseValidationError(
-                "structured tool output requires a submit_result call; plain text is not accepted",
-                code="submission_required",
-                suggestion=(
-                    "Call submit_result with the complete result as arguments matching its Schema. "
-                    "Do not return analysis or a JSON object as assistant text. "
-                    "Use context tools first if more source information is needed. "
-                    "No submission has been accepted."
-                ),
-            )
         try:
             output = parse_structured(call.response_text, call.response_model)
         except ValidationError as error:
             _reraise_response_validation_error(error)
         if output is None:
-            if call.submission is not None:
+            if call.response_text.strip():
                 try:
                     json.loads(call.response_text)
                 except json.JSONDecodeError as error:
                     raise ResponseValidationError(
-                        f"invalid structured output: submit_result JSON at line {error.lineno}, column {error.colno}: {error.msg}",
-                        code="invalid_submission_json",
+                        f"invalid structured output: JSON at line {error.lineno}, column {error.colno}: {error.msg}",
+                        code="invalid_response_json",
                         context={"line": error.lineno, "column": error.colno, "offset": error.pos},
                         suggestion=(
                             f"Correct the JSON syntax at line {error.lineno}, column {error.colno} "
-                            f"(offset {error.pos}): {error.msg}. Resubmit one complete argument object; "
+                            f"(offset {error.pos}): {error.msg}. Return one complete JSON object; "
                             "keep arrays and objects as JSON values, not JSON-encoded strings. "
                             "Escape quotes and line breaks inside string fields exactly once. "
-                            "The invalid submission was not accepted."
+                            "按报错位置核对引号、转义和括号；本次响应未被接受，请返回完整 JSON 对象。"
                         ),
                     ) from error
             raise ResponseValidationError(
@@ -390,7 +359,6 @@ class StructuredOutput(AgentExtension):
                     "检查引号、转义和括号，不要添加代码块、解释文字或额外对象。"
                 ),
             )
-        self.validate_arguments(call, output)
         if self.accept is not None:
             await self.accept(call, output)
         call.output = output
@@ -586,13 +554,7 @@ class RetryPolicy(AgentExtension):
             isinstance(error, ResponseValidationError)
             and isinstance(call.previous_error, ResponseValidationError)
             and error.message == call.previous_error.message
-            and call.response_text
-            == (
-                call.previous_outcome.tool_calls[0].function.get("arguments", "")
-                if len(call.previous_outcome.tool_calls) == 1
-                and call.previous_outcome.tool_calls[0].function.get("name") == SUBMIT_RESULT
-                else call.previous_outcome.text
-            )
+            and call.response_text == call.previous_outcome.text
         ):
             explanation = error.message
         else:
@@ -610,16 +572,9 @@ class RetryPolicy(AgentExtension):
         assert call.error is not None
         cause = call.error.__cause__
         errors: list[dict[str, object]] = []
-        invalid_fields: set[str] = set()
         if isinstance(cause, ValidationError):
             for failure in cause.errors(include_url=False):
                 diagnostic = _container_json_error(failure)
-                if (
-                    len(failure["loc"]) == 1
-                    and isinstance(failure["loc"][0], str)
-                    and diagnostic is not None
-                ):
-                    invalid_fields.add(failure["loc"][0])
                 detail: dict[str, object] = {
                     "loc": failure["loc"],
                     "type": failure["type"],
@@ -655,25 +610,6 @@ class RetryPolicy(AgentExtension):
             ensure_ascii=False,
         )
         if call.outcome is not None and call.outcome.tool_calls:
-            # Keep the raw outcome for recording. Do not teach retries to copy
-            # malformed container strings from a rejected submission's history.
-            if invalid_fields and (submission := call.submission) is not None:
-                history_call = next(
-                    (
-                        item
-                        for message in reversed(call.messages)
-                        for item in message.get("tool_calls", [])
-                        if item["id"] == submission.id
-                    ),
-                    None,
-                )
-                if history_call is not None:
-                    arguments = load_json_object(call.response_text)
-                    for field in invalid_fields:
-                        arguments.pop(field, None)
-                    history_call["function"]["arguments"] = json.dumps(
-                        arguments, ensure_ascii=False
-                    )
             for tool_call in call.outcome.tool_calls:
                 call.messages.append(
                     {

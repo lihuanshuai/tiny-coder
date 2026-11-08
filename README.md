@@ -186,6 +186,13 @@ For Python callers, `ApplyPatch(path, content=...)` writes a complete file. Line
 `start_line`/`end_line`/`content` fields must migrate to `old_start`/`old_count`/`new_text`,
 with `old_count=end_line-start_line+1`. `TextReplacement` and `from_text`/`to_text` are not supported.
 
+`TemporaryFileTools` in `tiny_coder.staged_file_tools` manages allowlisted temporary copies
+under `.cache`. Callers apply block or structured edits, then call its async `write_file` with
+the complete candidate and current revision. Domain validation runs before saving; failed
+writes retain earlier progress. Reads use the latest disk copy, original snapshots stay on
+disk, and closing removes only owned temporary files. It does not expose line replacement
+or insertion tools and does not publish changes to the caller's original files.
+
 ## Structured Agent (Factory)
 
 `create_structured_agent` builds a reusable agent. Call `invoke` for each task:
@@ -248,11 +255,10 @@ agent = create_structured_agent(
 )
 ```
 
-With tools and a response model, the loop exposes a `submit_result` tool carrying the final
-schema. Exploration uses normal tool calls without `response_format`; a submission is parsed
-and validated before acceptance. Validation feedback is returned as a tool result so the model
-can read more context and correct its next submission. A structured text response is also
-validated. Without tools, the agent requests JSON-schema output directly.
+Tools perform operations, and a final assistant response ends the loop. A response model
+uses Responses JSON-schema output and validates the final text before acceptance. Rejected
+final responses receive validation feedback as a user message; failed tool calls receive tool
+results. Both continue the same conversation so the model can repair the result.
 
 Set `max_attempts=3` to enable bounded transport and validation retries, and use an optional async
 `accept(call, output)` callback for business validation. Successful context tool rounds do not
@@ -284,7 +290,7 @@ from tiny_coder.context_tools import ContextFile, ContextTools
 agent = create_structured_agent(
     llm_config=LocalLlmConfig(),
     response_model=Plan,
-    system_prompt="Use list_files and read_file to inspect context, then submit_result.",
+    system_prompt="Use list_files and read_file to inspect context, then return the final JSON response.",
     max_attempts=3,
     extensions=(ContextTools([
         ContextFile(path="design.md", content=design_source, required=True),
