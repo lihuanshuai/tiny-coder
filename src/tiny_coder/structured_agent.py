@@ -379,6 +379,9 @@ class StructuredAgent(Agent[StructuredInput, StructuredResult]):
                 with call.timing.measure("prepare"):
                     await self.events.emit(CALL_STARTED, call)
                     await self.events.emit(BEFORE_CALL, call)
+                # Preparation may accept a result without another model request.
+                if call.output is not None:
+                    return
                 with call.timing.measure("model"):
                     call.outcome = await self._complete(call)
                 with call.timing.measure("response"):

@@ -19,6 +19,7 @@ from tiny_coder.structured_agent import (
     AFTER_CALL,
     BEFORE_CALL,
     CALL_FAILED,
+    CALL_FINISHED,
     EXCHANGE_RECEIVED,
     AgentCall,
     StructuredInput,
@@ -322,6 +323,56 @@ def _echo_call(text: str) -> ToolCall:
         id="c1",
         type="function",
         function={"name": "echo", "arguments": f'{{"text": "{text}"}}'},
+    )
+
+
+@pytest.mark.parametrize("after_tool", [False, True])
+def test_preparation_can_accept_output_without_another_model_request(
+    monkeypatch: pytest.MonkeyPatch, after_tool: bool
+) -> None:
+    ready = not after_tool
+    requests = 0
+    finished: list[AgentCall] = []
+    released: list[bool] = []
+
+    async def work() -> str:
+        nonlocal ready
+        ready = True
+        return "saved"
+
+    async def llm(**kwargs: Any) -> LlmChatOutcome:
+        nonlocal requests
+        requests += 1
+        assert after_tool and requests == 1
+        return _outcome(
+            tool_calls=(
+                ToolCall(id="work", type="function", function={"name": "work", "arguments": "{}"}),
+            )
+        )
+
+    async def prepare(call: AgentCall) -> None:
+        if ready:
+            call.resources.callback(released.append, True)
+            call.output = SampleStructured(name="saved", count=1)
+
+    async def record(call: AgentCall) -> None:
+        finished.append(call)
+
+    monkeypatch.setattr("tiny_coder.structured_agent.stream_llm_chat", llm)
+    agent = create_structured_agent(
+        llm_config=SampleLlmConfig(), response_model=SampleStructured, tools=[work]
+    )
+    agent.events.subscribe(BEFORE_CALL, prepare)
+    agent.events.subscribe(CALL_FINISHED, record)
+    result = asyncio.run(agent.invoke(StructuredInput(prompt="Save the result")))
+    assert result.output == SampleStructured(name="saved", count=1)
+    assert result.outcome is None
+    assert requests == int(after_tool)
+    assert len(finished) == requests + 1
+    assert finished[-1].output == result.output
+    assert released == [True]
+    assert [message["role"] for message in result.messages] == (
+        ["user", "assistant", "tool"] if after_tool else ["user"]
     )
 
 
