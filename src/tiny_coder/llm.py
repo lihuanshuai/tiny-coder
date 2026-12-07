@@ -7,6 +7,7 @@ import math
 import os
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ from openai.types.responses import Response, ResponseStreamEvent, ToolChoiceFunc
 from pydantic import BaseModel, ConfigDict, Field
 
 from tiny_coder.json_utils import JsonProtocolError, load_json_object
+from tiny_coder.llm_concurrency import request_slot
 from tiny_coder.tool_arguments import tool_parameter_schema
 
 logger = logging.getLogger(__name__)
@@ -60,6 +62,7 @@ class LlmConfig(BaseModel):
     think: bool
     timeout: float = Field(gt=0.0)
     max_output_tokens: int | None = Field(default=None, gt=0)
+    max_concurrent_requests: int | None = Field(default=None, gt=0, strict=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,8 +362,6 @@ async def stream_llm_chat(
         raise ValueError('messages must not be empty')
     if tool_choice is not None and not tools:
         raise ValueError('tool_choice requires tools')
-    started_at = datetime.now(timezone.utc).isoformat()
-    started = time.perf_counter()
     owns_client = client is None
     client = (
         client
@@ -379,6 +380,7 @@ async def stream_llm_chat(
     streamed_tools: set[int] = set()
     first_output: float | None = None
     stream: _ResponseStream | None = None
+    slots = AsyncExitStack()
     try:
         kwargs: dict[str, Any] = {
             'model': llm_cfg.llm_model,
@@ -404,6 +406,12 @@ async def stream_llm_chat(
         if response_format is not None:
             kwargs['text'] = {'format': response_format}
         create_response = cast(Callable[..., Awaitable[_ResponseStream]], client.responses.create)
+        if llm_cfg.max_concurrent_requests is not None:
+            await slots.enter_async_context(
+                request_slot(str(client.base_url), llm_cfg.max_concurrent_requests)
+            )
+        started_at = datetime.now(timezone.utc).isoformat()
+        started = time.perf_counter()
         stream = await create_response(**kwargs)
         async for event in stream:
             if (
@@ -465,16 +473,19 @@ async def stream_llm_chat(
                     if (valid := _positive_float_from_llm_field(value)) is not None:
                         server_timings[key] = valid
     finally:
-        if stream is not None:
-            try:
-                await stream.close()
-            except Exception:
-                pass
-        if owns_client:
-            try:
-                await client.close()
-            except Exception:
-                pass
+        try:
+            if stream is not None:
+                try:
+                    await stream.close()
+                except Exception:
+                    pass
+            if owns_client:
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+        finally:
+            await slots.aclose()
     if final is None:
         raise JsonProtocolError(
             'Responses stream ended without a terminal response; partial output rejected'

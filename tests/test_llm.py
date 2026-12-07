@@ -28,6 +28,7 @@ from tiny_coder.llm import (
     stream_llm_chat,
     tool_openai_spec,
 )
+from tiny_coder.llm_concurrency import request_slot
 from tiny_coder.state import State
 from tiny_coder.structured_agent import (
     CHUNK_RECEIVED,
@@ -235,6 +236,49 @@ def _run(**options: Any) -> LlmChatOutcome:
     )
 
 
+def test_stream_waits_for_request_slot_and_releases_it_on_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch(monkeypatch, [_delta("hello"), _terminal()])
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    config = SampleOpenAIConfig(max_concurrent_requests=1)
+
+    async def run() -> None:
+        streaming = asyncio.Event()
+
+        async def hold_stream(_: str) -> None:
+            streaming.set()
+            await asyncio.Future()
+
+        async with request_slot(config.base_url, 1):
+            task = asyncio.create_task(
+                stream_llm_chat(
+                    llm_cfg=config,
+                    messages=[{"role": "user", "content": "hi"}],
+                    on_chunk=hold_stream,
+                )
+            )
+            try:
+                await asyncio.sleep(0)
+                assert not FakeResponses.kwargs
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+        try:
+            await asyncio.wait_for(streaming.wait(), 2)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert FakeResponses.stream.closed
+        async with asyncio.timeout(1):
+            async with request_slot(config.base_url, 1):
+                pass
+
+    asyncio.run(run())
+
+
 def test_llm_config_declares_required_fields() -> None:
     assert set(LlmConfig.model_fields) == {
         "base_url",
@@ -244,6 +288,7 @@ def test_llm_config_declares_required_fields() -> None:
         "think",
         "timeout",
         "max_output_tokens",
+        "max_concurrent_requests",
     }
 
 

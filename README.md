@@ -51,6 +51,7 @@ class LocalLlmConfig(LlmConfig):
     think: bool = False
     timeout: float = 600.0
     max_output_tokens: int = 8192
+    max_concurrent_requests: int = 1
 
 
 SYSTEM = "You are a coding agent. Use tools to inspect and change the workspace."
@@ -94,6 +95,12 @@ final = asyncio.run(
 
 The first node added becomes the entry point; use `graph.set_entry("llm")` to be explicit. The
 default reducer appends new items for the `messages` key and replaces every other key.
+
+Set `max_concurrent_requests` to a positive integer to share a request limit across local
+processes under the same user and server origin (scheme, host, and port). Use the same value
+for every process calling that origin. Requests wait asynchronously before the HTTP timeout
+starts. Each request holds its slot until the stream closes. The default `None` leaves
+concurrency to the caller.
 
 ## Tools
 
