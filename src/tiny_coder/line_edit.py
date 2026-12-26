@@ -55,26 +55,6 @@ class LineReplacement(BaseModel):
     )
 
 
-class AdaptiveLineReplacement(LineReplacement):
-    """Source-grounded edit; matching full-line coordinates can disambiguate repeats."""
-
-    old_start: int = Field(
-        ge=1, strict=True, description="Original first line; must be accurate for repeated source."
-    )
-    old_count: int = Field(
-        ge=0, strict=True, description="Original line count; must be accurate for repeated source."
-    )
-    old_text: str = Field(
-        min_length=1,
-        description=(
-            "Required source fragment copied from the original snapshot. Coordinates are "
-            "hints for unique fragments. Repeated full lines need matching coordinates and source; "
-            "inline fragments must be unique. Surrounding source is preserved. Preserve context in "
-            "new_text; only actual changes become line replacements."
-        ),
-    )
-
-
 def text_revision(content: str) -> str:
     """Fingerprint the exact source, including its newline convention."""
     return sha256(content.encode("utf-8")).hexdigest()

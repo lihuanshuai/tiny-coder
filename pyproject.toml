@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tiny-coder"
-version = "1.5.1"
+version = "1.6.0"
 description = "Graph-based LLM agent runtime with tool calling and checkpointing"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,6 +17,12 @@ dependencies = [
     "pydantic>=2.0",
     "pyyaml>=6.0",
 ]
+
+[project.optional-dependencies]
+tui = ["rich>=14,<16", "textual>=8.2.8,<9"]
+
+[project.scripts]
+tiny-coder = "tiny_coder.cli:main"
 
 [dependency-groups]
 dev = [

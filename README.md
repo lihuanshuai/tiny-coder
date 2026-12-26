@@ -29,6 +29,54 @@ uv sync
 
 ## Quick Start
 
+### Command line
+
+Install `tiny-coder` to run one task at a time, or `tiny-coder[tui]` for the interactive terminal.
+From a checkout, use these uv commands to run the agent.
+
+```bash
+uv run tiny-coder --model YOUR_MODEL "Summarize this workspace"
+uv run --extra tui tiny-coder --model YOUR_MODEL
+```
+
+Set `OPENAI_MODEL` to omit `--model`. Set `OPENAI_API_KEY` for authenticated providers. Use
+`OPENAI_BASE_URL` or `--base-url` for a Responses-compatible server other than the default OpenAI
+endpoint. The agent uses the current directory as its workspace. Pass `-C DIR` to select another
+workspace. The agent can inspect and edit workspace files and run shell commands with your process
+permissions.
+
+The terminal keeps a conversation across prompts and saves input history in
+`.cache/tiny-coder.history` within the workspace. Enter submits, Ctrl+J adds a newline, Ctrl+C
+interrupts the active task, and `/exit` or Ctrl+Q closes the terminal.
+
+### CLI plugins
+
+An application supplies its argument parser and asynchronous command handler as a `CliPlugin`
+from `tiny_coder.cli`. The handler receives the initialized parser and parsed arguments. The
+application's console script calls `run_cli()` with its plugin.
+
+```python
+from tiny_coder.cli import CliPlugin, run_cli
+
+plugin = CliPlugin(build_parser, run_application)
+
+
+def main() -> int:
+    return run_cli(plugin)
+```
+
+For the shared interactive interface, subclass `tiny_coder.terminal.TerminalSession` and pass an
+instance to `run_terminal(session)`. Implement `command(text)` to validate the input and return
+its awaitable. A session can also supply command help, completions, immediate configuration
+commands, and its history path. `run_terminal` manages the session agent's lifecycle.
+
+For a customized interface, subclass `tiny_coder.tui.TerminalApp` and pass it as
+`run_terminal(session, app_factory=MyApp)` from the plugin's interactive handler. The subclass
+can extend `compose()` for layout, `CSS` for styling, and `BINDINGS` for shortcuts. Keep the
+widgets produced by `super().compose()` when using the inherited terminal actions.
+
+### Python API
+
 Define an LLM node, register a `ToolNode`, and route between them with a conditional edge.
 
 ```python
@@ -192,13 +240,6 @@ For Python callers, `ApplyPatch(path, content=...)` writes a complete file. Line
 `LineReplacement` and `text_revision` live in `tiny_coder.line_edit`. Callers using the former
 `start_line`/`end_line`/`content` fields must migrate to `old_start`/`old_count`/`new_text`,
 with `old_count=end_line-start_line+1`. `TextReplacement` and `from_text`/`to_text` are not supported.
-
-`TemporaryFileTools` in `tiny_coder.staged_file_tools` manages allowlisted temporary copies
-under `.cache`. Callers apply block or structured edits, then call its async `write_file` with
-the complete candidate and current revision. Domain validation runs before saving; failed
-writes retain earlier progress. Reads use the latest disk copy, original snapshots stay on
-disk, and closing removes only owned temporary files. It does not expose line replacement
-or insertion tools and does not publish changes to the caller's original files.
 
 ## Structured Agent (Factory)
 

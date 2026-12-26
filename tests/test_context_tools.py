@@ -12,9 +12,16 @@ from test_structured_agent import SampleLlmConfig, _outcome
 
 from tiny_coder.agent_extensions import CallRecording, ResponseValidationError, StructuredOutput
 from tiny_coder.checkpoint import JsonCheckpointer
-from tiny_coder.context_tools import ContextFile, ContextTools, unread_context_paths
+from tiny_coder.context_tools import (
+    ContextFile,
+    ContextTools,
+    acknowledge_context_write,
+    unread_context_paths,
+)
 from tiny_coder.graph import GraphError
+from tiny_coder.line_edit import text_revision
 from tiny_coder.llm import LlmChatOutcome, ToolCall, tool_openai_spec
+from tiny_coder.state import State
 from tiny_coder.structured_agent import (
     BEFORE_CALL,
     AgentCall,
@@ -93,6 +100,25 @@ def tool_call(name: str, **arguments: Any) -> ToolCall:
         type="function",
         function={"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
     )
+
+
+@pytest.mark.parametrize("ranges", [[], [[1, 1]], [[1, 2]]])
+def test_only_fully_read_source_is_acknowledged_after_edit(ranges: list[list[int]]) -> None:
+    before, after = "first\nsecond\n", "FIRST\ninserted\nsecond\n"
+    state: State = {
+        "context_reads": {"one.md": {"revision": text_revision(before), "ranges": ranges}}
+    }
+    acknowledge_context_write(state, "one.md", before, after)
+    if ranges == [[1, 2]]:
+        assert state["context_reads"]["one.md"] == {
+            "revision": text_revision(after),
+            "ranges": [[1, 3]],
+        }
+    else:
+        assert state["context_reads"]["one.md"]["revision"] == text_revision(before)
+    unread: State = {}
+    acknowledge_context_write(unread, "unread.md", before, after)
+    assert not unread
 
 
 def test_unread_paths_tracks_partial_reads_and_source_revisions(tmp_path: Path) -> None:
